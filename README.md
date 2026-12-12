@@ -15,7 +15,7 @@ The plugin requires `fs.read.data` and `fs.write.data` permissions for its confi
 allowed_permissions = ["fs.read.data", "fs.write.data"]
 ```
 
-PumpkinPIE is optional at runtime and provides server-wide placeholders when installed.
+PumpkinPIE is optional at runtime and supplies server and viewer placeholders when installed.
 
 When upgrading from `pumpkinhologram`, stop the server and copy its data from `plugins/data/pumpkinhologram` to `plugins/data/SimpleHolograms`. Update permission grants from `pumpkinhologram:` to `SimpleHolograms:` and update any plugin permission override to the name above.
 
@@ -25,7 +25,7 @@ When upgrading from `pumpkinhologram`, stop the server and copy its data from `p
 - `/hologram edit <name> addline|setline|removeline|insertbefore|insertafter ...` edits lines. Tab completion suggests existing names, permitted edit operations, and line numbers (including append positions and `insertafter 0`).
 - `/hologram list [page]`, `info`, `move`, `movehere`, `delete` and `reload` manage holograms.
 
-Holograms are shared server display entities, not per-player packets. Server-wide PumpkinPIE placeholders are refreshed once per second, including when PumpkinPIE loads after this plugin. Player-specific placeholders such as `%player_name%` cannot be resolved for each viewer on a shared entity and remain literal. Per-player visibility and view permissions are not supported. Item, block and interactive holograms, PlaceholderAPI/MiniPlaceholders compatibility and display-property editing commands are not ported.
+Static holograms use shared text display entities. Text containing placeholders uses viewer-specific packets on Java Edition 26.4, with distance and dimension filtering and a one-second refresh. PumpkinPIE resolves placeholders in the context of each viewer. Bedrock personalized displays, view permissions, item/block/interactive holograms, PlaceholderAPI/MiniPlaceholders compatibility and display-property editing commands are not supported.
 
 ## Build
 

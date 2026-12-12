@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod completion;
 pub mod config;
 pub mod data;
+mod packet;
 pub mod store;
 pub mod text;
 pub mod yaml;
@@ -99,17 +100,18 @@ impl Plugin for HologramPlugin {
             tracing::info!("Removed {swept} hologram entities left over from a previous run");
         }
         bridge::load_from_disk(&server, true).await;
-        let task = pumpkin_plugin_api::scheduler::schedule_repeating_task(20, 20, |_| async {
-            if let Some(_operation) = bridge::Operation::try_start() {
-                bridge::refresh_placeholders().await;
-            }
-        });
+        let task =
+            pumpkin_plugin_api::scheduler::schedule_repeating_task(20, 20, |server| async move {
+                if let Some(_operation) = bridge::Operation::try_start() {
+                    bridge::refresh_placeholders(&server).await;
+                }
+            });
         *PLACEHOLDER_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
         tracing::info!("SimpleHolograms enabled");
         Ok(())
     }
 
-    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         if let Some(task) = PLACEHOLDER_TASK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -120,6 +122,7 @@ impl Plugin for HologramPlugin {
         if bridge::with_state(|s| s.dirty) {
             bridge::save_to_disk();
         }
+        packet::clear(&context.get_server()).await;
         bridge::remove_all_entities();
         tracing::info!("SimpleHolograms disabled");
         Ok(())
@@ -401,8 +404,8 @@ const HELP_TEXT: &[&str] = &[
     "- /hologram reload - Reloads the config and all holograms",
     "",
     "Coordinates accept ~ (relative to the hologram) and ~~ (relative to you).",
-    "Holograms are visible to everyone the server tracks; per-player visibility",
-    "is not supported by this port.",
+    "Placeholder holograms resolve independently for Java 26.4 viewers.",
+    "Bedrock personalized displays and view permissions are not supported.",
 ];
 
 fn list(

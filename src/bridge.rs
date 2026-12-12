@@ -275,6 +275,10 @@ async fn apply(server: &Server, data: &HologramData, entity: &Entity, default_vi
 ///
 /// The single entry point every command path uses after mutating data.
 pub async fn sync(server: &Server, data: &HologramData) {
+    if crate::packet::personalized(data) {
+        despawn(&data.name);
+        return;
+    }
     let key = State::key(&data.name);
     let default_visibility = with_state(|s| s.config.visibility_distance);
 
@@ -300,38 +304,19 @@ pub async fn sync(server: &Server, data: &HologramData) {
     }
 }
 
-/// Re-resolve shared placeholders after plugins have loaded and as values change.
-pub async fn refresh_placeholders() {
-    let data = with_state(|s| {
-        s.holograms
-            .values()
-            .filter(|hologram| hologram.text.iter().any(|line| line.contains('%')))
-            .cloned()
-            .collect::<Vec<_>>()
+/// Reconcile per-viewer placeholder displays after plugins have loaded and as values change.
+pub async fn refresh_placeholders(server: &Server) {
+    let (personalized, distance) = with_state(|s| {
+        (
+            s.holograms
+                .values()
+                .filter(|d| crate::packet::personalized(d))
+                .cloned()
+                .collect(),
+            s.config.visibility_distance,
+        )
     });
-    for hologram in data {
-        let joined = textmod::legacy_ampersand_to_section(&textmod::join_lines(&hologram.text));
-        let Ok(resolved) = PieClient::new().set_placeholders(None, &joined).await else {
-            continue;
-        };
-        let key = State::key(&hologram.name);
-        let entity = with_state(|s| {
-            if s.rendered.get(&key) == Some(&resolved.text) {
-                None
-            } else {
-                s.entities.remove(&key)
-            }
-        });
-        if let Some(entity) = entity {
-            if let Some(display) = entity.as_text_display() {
-                display.set_text(TextComponent::from_legacy_string(&resolved.text));
-            }
-            with_state(|s| {
-                s.rendered.insert(key.clone(), resolved.text);
-                s.entities.insert(key, entity);
-            });
-        }
-    }
+    crate::packet::refresh(server, personalized, distance).await;
 }
 
 /// Despawns a hologram's entity and forgets it.
@@ -387,6 +372,7 @@ pub async fn load_from_disk(server: &Server, initial: bool) -> bool {
     }
 
     if !initial {
+        crate::packet::clear(server).await;
         remove_all_entities();
         sweep_marked_entities(server);
     }
@@ -398,6 +384,10 @@ pub async fn load_from_disk(server: &Server, initial: bool) -> bool {
     let default_visibility = with_state(|s| s.config.visibility_distance);
     for data in report.holograms {
         let key = State::key(&data.name);
+        if crate::packet::personalized(&data) {
+            with_state(|s| s.holograms.insert(key, data));
+            continue;
+        }
         match spawn(server, &data, default_visibility).await {
             Some(entity) => with_state(|s| {
                 s.entities.insert(key.clone(), entity);
