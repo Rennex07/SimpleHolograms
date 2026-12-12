@@ -75,7 +75,7 @@ jobs:
           tag_name: ${{ inputs.tag }}
           files: target/wasm32-wasip3/release/pumpkin_holograms.wasm
           fail_on_unmatched_files: true
-          body: Rebuilt for wasm32-wasip3.
+          body: Updated for Pumpkin 0.3.0.
       - name: Publish to Pumpkin Market
         if: inputs.publish_market
         uses: filiphsps/pumpkin-plugins/actions/publish-to-pumpkin-market@publish-to-pumpkin-market-v0.0.4
@@ -85,4 +85,4 @@ jobs:
           wasm-file: target/wasm32-wasip3/release/pumpkin_holograms.wasm
           api-token: ${{ secrets.MARKET_API_TOKEN }}
           track: stable
-          release-notes: Rebuilt for wasm32-wasip3.
+          release-notes: Updated for Pumpkin 0.3.0.

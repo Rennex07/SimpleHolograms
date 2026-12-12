@@ -83,28 +83,33 @@ impl Plugin for HologramPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+        let _operation = bridge::Operation::try_start();
         let data_folder = std::path::PathBuf::from(context.get_data_folder());
         bridge::init(bridge::load_config(&data_folder), data_folder);
 
         register_permissions(&context);
-        context.register_command(hologram_command(), "command");
+        context
+            .register_command(hologram_command(), "command".to_owned())
+            .await;
 
         let server = context.get_server();
         let swept = bridge::sweep_marked_entities(&server);
         if swept > 0 {
             tracing::info!("Removed {swept} hologram entities left over from a previous run");
         }
-        bridge::load_from_disk(&server, true);
-        let task = pumpkin_plugin_api::scheduler::schedule_repeating_task(20, 20, |_| {
-            bridge::refresh_placeholders()
+        bridge::load_from_disk(&server, true).await;
+        let task = pumpkin_plugin_api::scheduler::schedule_repeating_task(20, 20, |_| async {
+            if let Some(_operation) = bridge::Operation::try_start() {
+                bridge::refresh_placeholders().await;
+            }
         });
         *PLACEHOLDER_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
         tracing::info!("SimpleHolograms enabled");
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
         if let Some(task) = PLACEHOLDER_TASK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -160,8 +165,10 @@ fn register_permissions(context: &Context) {
     }
 }
 
-fn permitted(sender: &CommandSender, server: &Server, suffix: &str) -> bool {
-    sender.has_permission(server, &format!("{PLUGIN_NAME}:{suffix}"))
+async fn permitted(sender: &CommandSender, suffix: &str) -> bool {
+    sender
+        .has_permission(format!("{PLUGIN_NAME}:{suffix}"))
+        .await
 }
 
 #[cfg(test)]
@@ -228,10 +235,10 @@ struct HologramSuggestions {
 }
 
 impl CommandSuggestionHandler for HologramSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         request: pumpkin_plugin_api::command::SuggestionRequest,
     ) -> pumpkin_plugin_api::command::CommandSuggestions {
         let holograms = bridge::with_state(|state| {
@@ -241,14 +248,13 @@ impl CommandSuggestionHandler for HologramSuggestions {
                 .map(|hologram| (hologram.name.clone(), hologram.text.len()))
                 .collect::<Vec<_>>()
         });
-        let allowed: Vec<_> = completion::EDITS
-            .iter()
-            .copied()
-            .filter(|edit| {
-                let (node, _) = line_edit_permission(LineEdit::parse(edit).expect("known edit"));
-                permitted(&sender, &server, node)
-            })
-            .collect();
+        let mut allowed = Vec::new();
+        for edit in completion::EDITS {
+            let (node, _) = line_edit_permission(LineEdit::parse(edit).expect("known edit"));
+            if permitted(&sender, node).await {
+                allowed.push(edit);
+            }
+        }
         let (offset, values) =
             completion::suggestions(&request.remaining, self.editing, &holograms, &allowed);
         pumpkin_plugin_api::command::CommandSuggestions {
@@ -319,7 +325,7 @@ fn arg_name(args: &ConsumedArgs, key: &str) -> Option<String> {
 }
 
 impl pumpkin_plugin_api::commands::CommandHandler for Handler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -329,12 +335,12 @@ impl pumpkin_plugin_api::commands::CommandHandler for Handler {
         // usable `/hologram help`. Checking it here means an administrator who denies it
         // turns the whole tree off in one place, instead of the node being registered and
         // never consulted.
-        if !permitted(&sender, &server, "command") {
+        if !permitted(&sender, "command").await {
             error(&sender, "You don't have the required permission to do that");
             return Ok(0);
         }
         if let Some(suffix) = self.permission()
-            && !permitted(&sender, &server, suffix)
+            && !permitted(&sender, suffix).await
         {
             error(&sender, "You don't have the required permission to do that");
             return Ok(0);
@@ -351,6 +357,13 @@ impl pumpkin_plugin_api::commands::CommandHandler for Handler {
             return Ok(0);
         }
 
+        let Some(_operation) = bridge::Operation::try_start() else {
+            error(
+                &sender,
+                "Another hologram operation is in progress. Try again.",
+            );
+            return Ok(0);
+        };
         match self {
             Self::Help => {
                 for line in HELP_TEXT {
@@ -360,13 +373,13 @@ impl pumpkin_plugin_api::commands::CommandHandler for Handler {
                 Ok(0)
             }
             Self::List => list(&sender, &args),
-            Self::Create => create(&sender, &server, &args),
-            Self::Edit => edit(&sender, &server, &args),
+            Self::Create => create(&sender, &server, &args).await,
+            Self::Edit => edit(&sender, &server, &args).await,
             Self::Info => info_command(&sender, &args),
             Self::Delete => delete(&sender, &args),
-            Self::Move => move_to(&sender, &server, &args),
-            Self::MoveHere => move_here(&sender, &server, &args),
-            Self::Reload => reload(&sender, &server),
+            Self::Move => move_to(&sender, &server, &args).await,
+            Self::MoveHere => move_here(&sender, &server, &args).await,
+            Self::Reload => reload(&sender, &server).await,
         }
     }
 }
@@ -449,7 +462,7 @@ fn list(
     Ok(0)
 }
 
-fn create(
+async fn create(
     sender: &CommandSender,
     server: &Server,
     args: &ConsumedArgs,
@@ -497,7 +510,7 @@ fn create(
         data.text = lines;
     }
 
-    bridge::sync(server, &data);
+    bridge::sync(server, &data).await;
     bridge::with_state(|s| {
         s.holograms.insert(State::key(&data.name), data.clone());
         s.dirty = true;
@@ -508,7 +521,7 @@ fn create(
     Ok(0)
 }
 
-fn edit(
+async fn edit(
     sender: &CommandSender,
     server: &Server,
     args: &ConsumedArgs,
@@ -532,12 +545,12 @@ fn edit(
     };
 
     let (node, denied) = line_edit_permission(edit);
-    if !permitted(sender, server, node) {
+    if !permitted(sender, node).await {
         error(sender, denied);
         return Ok(0);
     }
 
-    apply_line_edit(sender, server, data, edit, &tail)
+    apply_line_edit(sender, server, data, edit, &tail).await
 }
 
 fn line_edit_permission(edit: LineEdit) -> (&'static str, &'static str) {
@@ -565,7 +578,7 @@ fn line_edit_permission(edit: LineEdit) -> (&'static str, &'static str) {
     }
 }
 
-fn apply_line_edit(
+async fn apply_line_edit(
     sender: &CommandSender,
     server: &Server,
     mut data: HologramData,
@@ -591,7 +604,7 @@ fn apply_line_edit(
 
     match data::edit_line(&mut data.text, edit, number, &text) {
         Ok(line) => {
-            save_text(sender, server, &data);
+            save_text(sender, server, &data).await;
             match edit {
                 LineEdit::InsertBefore | LineEdit::InsertAfter => success(sender, "Inserted line"),
                 _ => success(sender, &format!("Changed text for line {line}")),
@@ -622,12 +635,12 @@ fn line_text(tail: &str) -> String {
     tail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn save_text(sender: &CommandSender, server: &Server, data: &HologramData) {
+async fn save_text(sender: &CommandSender, server: &Server, data: &HologramData) {
     bridge::with_state(|s| {
         s.holograms.insert(State::key(&data.name), data.clone());
         s.dirty = true;
     });
-    bridge::sync(server, data);
+    bridge::sync(server, data).await;
     save_changed(sender);
 }
 
@@ -754,7 +767,7 @@ fn delete(
     Ok(0)
 }
 
-fn move_to(
+async fn move_to(
     sender: &CommandSender,
     server: &Server,
     args: &ConsumedArgs,
@@ -808,11 +821,11 @@ fn move_to(
         data.location.pitch,
     );
     location.dimension = data.location.dimension.clone();
-    set_location(sender, server, data.name.clone(), location);
+    set_location(sender, server, data.name.clone(), location).await;
     Ok(0)
 }
 
-fn move_here(
+async fn move_here(
     sender: &CommandSender,
     server: &Server,
     args: &ConsumedArgs,
@@ -841,11 +854,11 @@ fn move_here(
         data.location.pitch,
     )
     .in_dimension(world.get_dimension());
-    set_location(sender, server, data.name, location);
+    set_location(sender, server, data.name, location).await;
     Ok(0)
 }
 
-fn set_location(sender: &CommandSender, server: &Server, name: String, location: Location) {
+async fn set_location(sender: &CommandSender, server: &Server, name: String, location: Location) {
     let Some(mut data) = bridge::with_state(|s| s.get(&name).cloned()) else {
         return;
     };
@@ -857,7 +870,7 @@ fn set_location(sender: &CommandSender, server: &Server, name: String, location:
         s.holograms.insert(State::key(&name), data.clone());
         s.dirty = true;
     });
-    bridge::sync(server, &data);
+    bridge::sync(server, &data).await;
 
     save_changed(sender);
 
@@ -875,7 +888,7 @@ fn set_location(sender: &CommandSender, server: &Server, name: String, location:
     );
 }
 
-fn reload(
+async fn reload(
     sender: &CommandSender,
     server: &Server,
 ) -> pumpkin_plugin_api::Result<i32, CommandError> {
@@ -892,7 +905,7 @@ fn reload(
     });
     bridge::with_state(|s| s.config = config);
 
-    if !bridge::load_from_disk(server, false) {
+    if !bridge::load_from_disk(server, false).await {
         error(
             sender,
             "Reload failed: holograms.yml did not load completely; existing holograms were retained",

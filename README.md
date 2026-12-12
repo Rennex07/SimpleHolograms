@@ -4,9 +4,9 @@ Simple persistent text holograms for Pumpkin. This is a port of [FancyHolograms]
 
 ## Installation
 
-Built for Pumpkin **0.2.1+26.3-26.51**. Put `pumpkin_holograms.wasm` in the server's `plugins` directory and restart.
+Built for Pumpkin **0.3.0**. Put `pumpkin_holograms.wasm` in the server's `plugins` directory and restart.
 
-This build requires a Pumpkin runtime with WASIp3 support as well as the matching plugin WIT.
+The build uses Pumpkin?s v0.2 plugin API and WASIp3.
 
 The plugin requires `fs.read.data` and `fs.write.data` permissions for its configuration and saved holograms. On a headless server, approve them in `pumpkin.toml`:
 
@@ -29,7 +29,7 @@ Holograms are shared server display entities, not per-player packets. Server-wid
 
 ## Build
 
-Use Rust 1.100.0 with `wasm32-wasip3`. The toolchain is pinned in `rust-toolchain.toml`. Dependencies are fetched from crates.io and the published PumpkinPIE `v0.2.5` Git tag.
+Use Rust 1.100.0 with `wasm32-wasip3`. The toolchain is pinned in `rust-toolchain.toml`. Cargo resolves the pinned Pumpkin 0.3.0 SDK and the compatible PumpkinPIE client.
 
 ```sh
 rustup target add wasm32-wasip3

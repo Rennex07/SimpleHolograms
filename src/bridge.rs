@@ -61,6 +61,26 @@ impl State {
     }
 }
 
+/// Serializes world changes across async host calls. The tick skips updates while a command is active.
+pub struct Operation;
+
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Operation {
+    pub fn try_start() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 
 /// Installs the state on load. Called once per load.
@@ -119,16 +139,22 @@ pub fn sweep_marked_entities(server: &Server) -> usize {
 }
 
 /// Spawns the entity for `data` and applies every descriptor.
-pub fn spawn(server: &Server, data: &HologramData, default_visibility: i32) -> Option<Entity> {
+pub async fn spawn(
+    server: &Server,
+    data: &HologramData,
+    default_visibility: i32,
+) -> Option<Entity> {
     let world = location_world(server, &data.location)?;
-    let entity = world.spawn_entity(EntityType::TextDisplay, data.location.position());
+    let entity = world
+        .spawn_entity(EntityType::TextDisplay, data.location.position())
+        .await;
 
     // Real entities tick, unlike upstream's packet-only displays.
     entity.set_has_gravity(false);
     entity.set_custom_name(TextComponent::text(MARKER));
     entity.set_custom_name_visible(false);
 
-    apply(server, data, &entity, default_visibility);
+    apply(server, data, &entity, default_visibility).await;
     Some(entity)
 }
 
@@ -145,7 +171,7 @@ fn location_world(server: &Server, location: &crate::data::Location) -> Option<W
 /// Pushes every descriptor value from `data` onto `entity`.
 ///
 /// Mirrors `Hologram1_20_4.update` (`:89-188`) for the text-display subset.
-fn apply(server: &Server, data: &HologramData, entity: &Entity, default_visibility: i32) {
+async fn apply(server: &Server, data: &HologramData, entity: &Entity, default_visibility: i32) {
     let (Some(display), Some(text_display)) = (entity.as_display(), entity.as_text_display())
     else {
         tracing::warn!(
@@ -208,7 +234,7 @@ fn apply(server: &Server, data: &HologramData, entity: &Entity, default_visibili
     // Position and rotation. Upstream uses `setPosRaw`/`setYRot`/`setXRot`
     // (`Hologram1_20_4:101-103`); on a real entity that is `teleport`.
     if let Some(world) = location_world(server, &data.location) {
-        entity.teleport(data.location.position(), world);
+        entity.teleport(data.location.position(), world).await;
     }
     entity.set_rotation(data.location.yaw, data.location.pitch);
 
@@ -227,6 +253,7 @@ fn apply(server: &Server, data: &HologramData, entity: &Entity, default_visibili
     let pie = PieClient::new();
     let resolved = pie
         .set_placeholders(None, &joined)
+        .await
         .unwrap_or_else(|_| ResolvedLine {
             text: joined.clone(),
             unresolved: vec![],
@@ -247,13 +274,13 @@ fn apply(server: &Server, data: &HologramData, entity: &Entity, default_visibili
 /// otherwise re-applies every descriptor.
 ///
 /// The single entry point every command path uses after mutating data.
-pub fn sync(server: &Server, data: &HologramData) {
+pub async fn sync(server: &Server, data: &HologramData) {
     let key = State::key(&data.name);
     let default_visibility = with_state(|s| s.config.visibility_distance);
 
     let needs_spawn = with_state(|s| !s.entities.contains_key(&key));
     if needs_spawn {
-        match spawn(server, data, default_visibility) {
+        match spawn(server, data, default_visibility).await {
             Some(entity) => {
                 with_state(|s| s.entities.insert(key, entity));
             }
@@ -268,13 +295,13 @@ pub fn sync(server: &Server, data: &HologramData) {
 
     let entity = with_state(|s| s.entities.remove(&key));
     if let Some(entity) = entity {
-        apply(server, data, &entity, default_visibility);
+        apply(server, data, &entity, default_visibility).await;
         with_state(|s| s.entities.insert(key, entity));
     }
 }
 
 /// Re-resolve shared placeholders after plugins have loaded and as values change.
-pub fn refresh_placeholders() {
+pub async fn refresh_placeholders() {
     let data = with_state(|s| {
         s.holograms
             .values()
@@ -284,7 +311,7 @@ pub fn refresh_placeholders() {
     });
     for hologram in data {
         let joined = textmod::legacy_ampersand_to_section(&textmod::join_lines(&hologram.text));
-        let Ok(resolved) = PieClient::new().set_placeholders(None, &joined) else {
+        let Ok(resolved) = PieClient::new().set_placeholders(None, &joined).await else {
             continue;
         };
         let key = State::key(&hologram.name);
@@ -321,7 +348,7 @@ pub fn despawn(name: &str) {
 /// Re-reads `holograms.yml`, spawning an entity for each hologram.
 ///
 /// Reload validates the complete file before removing existing entities.
-pub fn load_from_disk(server: &Server, initial: bool) -> bool {
+pub async fn load_from_disk(server: &Server, initial: bool) -> bool {
     let (mut report, path) = with_state(|s| {
         let path = s.holograms_file();
         let world_names = server
@@ -371,7 +398,7 @@ pub fn load_from_disk(server: &Server, initial: bool) -> bool {
     let default_visibility = with_state(|s| s.config.visibility_distance);
     for data in report.holograms {
         let key = State::key(&data.name);
-        match spawn(server, &data, default_visibility) {
+        match spawn(server, &data, default_visibility).await {
             Some(entity) => with_state(|s| {
                 s.entities.insert(key.clone(), entity);
                 s.holograms.insert(key, data);

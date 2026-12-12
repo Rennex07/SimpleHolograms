@@ -1,8 +1,8 @@
 [package]
 name = "pumpkin-holograms"
-version = "1.0.1"
+version = "1.2.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.100"
 description = "Persistent text holograms for Pumpkin"
 license = "MIT"
 repository = "https://github.com/Rennex07/SimpleHolograms"
@@ -11,6 +11,6 @@ repository = "https://github.com/Rennex07/SimpleHolograms"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pumpkin-plugin-api = "=0.2.1"
-pumpkin-pie = { git = "https://github.com/Rennex07/PumpkinPIE", tag = "v0.2.5" }
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
+pumpkin-pie = { git = "https://github.com/Rennex07/PumpkinPIE", rev = "ad93afc2976edc163fcc84a75648d3ee7a93ff4e" }
 tracing = "0.1"
