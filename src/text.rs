@@ -165,9 +165,366 @@ pub fn parse_double(raw: &str) -> Option<f64> {
     raw.trim().parse::<f64>().ok()
 }
 
+/// The 16 legacy colours in code order, `0` to `f`.
+const CODE_COLOURS: [&str; 16] = [
+    "black",
+    "dark_blue",
+    "dark_green",
+    "dark_aqua",
+    "dark_red",
+    "dark_purple",
+    "gold",
+    "gray",
+    "dark_gray",
+    "blue",
+    "green",
+    "aqua",
+    "red",
+    "light_purple",
+    "yellow",
+    "white",
+];
+
+/// Formats in code order, `k` to `o`.
+const FORMATS: [&str; 5] = [
+    "obfuscated",
+    "bold",
+    "strikethrough",
+    "underlined",
+    "italic",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Paint {
+    Named(&'static str),
+    Rgb(u32),
+}
+
+/// A run of text in one style. Bit `n` of `formats` is entry `n` of [`FORMATS`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Span {
+    pub text: String,
+    pub paint: Option<Paint>,
+    pub formats: u8,
+}
+
+/// Splits text into styled runs. Understands `&` and section-sign codes, `&#RRGGBB`, and the
+/// tags `<#RRGGBB>`, `<red>`, `<bold>`, `<reset>`, `<gradient:#RRGGBB:#RRGGBB>` and `<rainbow>`.
+/// Anything else stays as written.
+pub fn spans(input: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    parse_spans(input, &mut Span::default(), &mut out);
+    out
+}
+
+fn flush(style: &mut Span, out: &mut Vec<Span>) {
+    if !style.text.is_empty() {
+        out.push(style.clone());
+        style.text.clear();
+    }
+}
+
+fn parse_spans(input: &str, style: &mut Span, out: &mut Vec<Span>) {
+    let mut rest = input;
+    while let Some(c) = rest.chars().next() {
+        let used = match c {
+            '&' | '\u{a7}' => {
+                legacy_code(&rest[c.len_utf8()..], style, out).map(|n| n + c.len_utf8())
+            }
+            '<' => tag(rest, style, out),
+            _ => None,
+        };
+        let used = used.unwrap_or_else(|| {
+            style.text.push(c);
+            c.len_utf8()
+        });
+        rest = &rest[used..];
+    }
+    flush(style, out);
+}
+
+fn hex(raw: &str) -> Option<u32> {
+    let digits = raw.strip_prefix('#')?;
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(digits, 16).ok())
+        .flatten()
+}
+
+/// Applies the code after a code symbol and returns its length.
+fn legacy_code(rest: &str, style: &mut Span, out: &mut Vec<Span>) -> Option<usize> {
+    if let Some(rgb) = rest.get(..7).and_then(hex) {
+        flush(style, out);
+        style.paint = Some(Paint::Rgb(rgb));
+        style.formats = 0;
+        return Some(7);
+    }
+    let code = rest.chars().next()?.to_ascii_lowercase();
+    if !LEGACY_CODES.contains(&code) {
+        return None;
+    }
+    flush(style, out);
+    if let Some(index) = code.to_digit(16) {
+        style.paint = Some(Paint::Named(CODE_COLOURS[index as usize]));
+        style.formats = 0;
+    } else if code == 'r' {
+        style.paint = None;
+        style.formats = 0;
+    } else {
+        style.formats |= 1 << (code as u8 - b'k');
+    }
+    Some(1)
+}
+
+fn named(name: &str) -> Option<&'static str> {
+    let name = match name {
+        "grey" => "gray",
+        "dark_grey" => "dark_gray",
+        name => name,
+    };
+    CODE_COLOURS.iter().copied().find(|known| *known == name)
+}
+
+fn format_bit(name: &str) -> Option<u8> {
+    let name = match name {
+        "b" => "bold",
+        "i" | "em" => "italic",
+        "u" => "underlined",
+        "st" => "strikethrough",
+        "obf" => "obfuscated",
+        name => name,
+    };
+    let index = FORMATS.iter().position(|known| *known == name)?;
+    Some(1 << index)
+}
+
+/// Applies the tag `rest` starts with and returns how much of `rest` it covers.
+fn tag(rest: &str, style: &mut Span, out: &mut Vec<Span>) -> Option<usize> {
+    let end = rest.find('>')?;
+    let name = rest[1..end].to_ascii_lowercase();
+    let after = end + 1;
+    if let Some(closed) = name.strip_prefix('/') {
+        if let Some(bit) = format_bit(closed) {
+            flush(style, out);
+            style.formats &= !bit;
+        } else if named(closed).is_some() || hex(closed).is_some() {
+            flush(style, out);
+            style.paint = None;
+        } else {
+            return None;
+        }
+        return Some(after);
+    }
+    if name == "reset" {
+        flush(style, out);
+        style.paint = None;
+        style.formats = 0;
+        return Some(after);
+    }
+    if let Some(bit) = format_bit(&name) {
+        flush(style, out);
+        style.formats |= bit;
+        return Some(after);
+    }
+    if let Some(paint) = colour(&name) {
+        flush(style, out);
+        style.paint = Some(paint);
+        return Some(after);
+    }
+
+    let (stops, close) = if name == "rainbow" {
+        (Vec::new(), "</rainbow>")
+    } else {
+        let stops = name
+            .strip_prefix("gradient:")?
+            .split(':')
+            .map(|stop| colour(stop).map(rgb))
+            .collect::<Option<Vec<_>>>()?;
+        if stops.len() < 2 {
+            return None;
+        }
+        (stops, "</gradient>")
+    };
+    flush(style, out);
+    let body = &rest[after..];
+    let (inner, used) = match body.to_ascii_lowercase().find(close) {
+        Some(at) => (&body[..at], at + close.len()),
+        None => (body, body.len()),
+    };
+    let mut runs = Vec::new();
+    let mut inside = Span {
+        formats: style.formats,
+        ..Span::default()
+    };
+    parse_spans(inner, &mut inside, &mut runs);
+    let total = runs
+        .iter()
+        .map(|run| run.text.chars().count())
+        .sum::<usize>();
+    let mut index = 0;
+    for run in runs {
+        if run.paint.is_some() {
+            index += run.text.chars().count();
+            out.push(run);
+            continue;
+        }
+        for c in run.text.chars() {
+            let position = index as f32 / total.saturating_sub(1).max(1) as f32;
+            index += 1;
+            out.push(Span {
+                text: c.to_string(),
+                paint: Some(Paint::Rgb(if stops.is_empty() {
+                    rainbow(position)
+                } else {
+                    blend(&stops, position)
+                })),
+                formats: run.formats,
+            });
+        }
+    }
+    Some(after + used)
+}
+
+fn colour(name: &str) -> Option<Paint> {
+    hex(name)
+        .map(Paint::Rgb)
+        .or_else(|| named(name).map(Paint::Named))
+}
+
+fn rgb(paint: Paint) -> u32 {
+    match paint {
+        Paint::Rgb(rgb) => rgb,
+        Paint::Named(name) => named_rgb(name).unwrap_or(0xFF_FF_FF),
+    }
+}
+
+/// The colour at `position` (0 to 1) along evenly spaced stops.
+fn blend(stops: &[u32], position: f32) -> u32 {
+    let scaled = position * (stops.len() - 1) as f32;
+    let first = (scaled as usize).min(stops.len() - 2);
+    let part = scaled - first as f32;
+    [16, 8, 0].iter().fold(0, |out, shift| {
+        let channel = |rgb: u32| ((rgb >> shift) & 255) as f32;
+        let from = channel(stops[first]);
+        let value = from + (channel(stops[first + 1]) - from) * part;
+        out | ((value.round() as u32) << shift)
+    })
+}
+
+fn rainbow(position: f32) -> u32 {
+    const STOPS: [u32; 6] = [
+        0xFF_55_55, 0xFF_FF_55, 0x55_FF_55, 0x55_FF_FF, 0x55_55_FF, 0xFF_55_FF,
+    ];
+    blend(&STOPS, position)
+}
+
+/// Renders text as a JSON text component.
+pub fn component_json(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("{\"text\":\"\"");
+    for (index, span) in spans(input).iter().enumerate() {
+        out.push_str(if index == 0 { ",\"extra\":[" } else { "," });
+        out.push_str("{\"text\":\"");
+        for c in span.text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if c < ' ' => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        match span.paint {
+            Some(Paint::Named(name)) => {
+                let _ = write!(out, ",\"color\":\"{name}\"");
+            }
+            Some(Paint::Rgb(rgb)) => {
+                let _ = write!(out, ",\"color\":\"#{rgb:06x}\"");
+            }
+            None => {}
+        }
+        for (bit, format) in FORMATS.iter().enumerate() {
+            if span.formats & (1 << bit) != 0 {
+                let _ = write!(out, ",\"{format}\":true");
+            }
+        }
+        out.push('}');
+    }
+    out.push_str(if out.ends_with('}') { "]}" } else { "}" });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_codes_make_spans() {
+        assert_eq!(
+            component_json("&aHi &lyou\u{a7}r \"&#FF8800x"),
+            concat!(
+                r#"{"text":"","extra":[{"text":"Hi ","color":"green"},"#,
+                r#"{"text":"you","color":"green","bold":true},{"text":" \""},"#,
+                r##"{"text":"x","color":"#ff8800"}]}"##
+            )
+        );
+        assert_eq!(component_json(""), r#"{"text":""}"#);
+        assert_eq!(
+            component_json("a\nb"),
+            r#"{"text":"","extra":[{"text":"a\u000ab"}]}"#
+        );
+    }
+
+    #[test]
+    fn unknown_codes_and_tags_stay_as_written() {
+        for text in [
+            "Fish & Chips",
+            "&",
+            "<",
+            "a < b > c",
+            "<gradient:red>x",
+            "&#12xx45",
+            "\u{e9}&\u{e9}",
+        ] {
+            let joined: String = spans(text).into_iter().map(|span| span.text).collect();
+            assert_eq!(joined, text);
+        }
+    }
+
+    #[test]
+    fn tags_open_and_close() {
+        let spans = spans("<red>a<b>b</b>c</red>d<#00FF00>e<reset>f");
+        let styles: Vec<_> = spans
+            .iter()
+            .map(|s| (s.text.as_str(), s.paint, s.formats))
+            .collect();
+        assert_eq!(
+            styles,
+            [
+                ("a", Some(Paint::Named("red")), 0),
+                ("b", Some(Paint::Named("red")), 2),
+                ("c", Some(Paint::Named("red")), 0),
+                ("d", None, 0),
+                ("e", Some(Paint::Rgb(0x00_FF_00)), 0),
+                ("f", None, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn gradients_run_from_the_first_to_the_last_letter() {
+        let spans = spans("<gradient:#000000:#0000FF>a&lb</gradient>c");
+        assert_eq!(spans[0].paint, Some(Paint::Rgb(0)));
+        assert_eq!(spans[1].paint, Some(Paint::Rgb(0xFF)));
+        assert_eq!(spans[1].formats, 2);
+        assert_eq!((spans[2].text.as_str(), spans[2].paint), ("c", None));
+        assert_eq!(blend(&[0, 0xFF, 0], 0.5), 0xFF);
+        assert_eq!(
+            super::spans("<rainbow>x")[0].paint,
+            Some(Paint::Rgb(0xFF_55_55))
+        );
+    }
 
     #[test]
     fn rewrites_known_ampersand_codes() {
