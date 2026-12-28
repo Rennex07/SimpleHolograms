@@ -43,6 +43,7 @@ const HOLOGRAM_COMMANDS: &[(&str, &str, &str)] = &[
         "hologram.edit.move_here",
         "Move a hologram to your position",
     ),
+    ("scale", "hologram.edit.scale", "Resize a hologram"),
     ("reload", "admin", "Reload the config and holograms"),
 ];
 
@@ -189,6 +190,7 @@ fn hologram_command() -> Command {
     let name = || CommandNode::argument("name", &ArgumentType::String(StringType::SingleWord));
     let existing_name = || name().suggest(HologramSuggestions { editing: false });
     let coords = || CommandNode::argument("coords", &ArgumentType::String(StringType::Greedy));
+    let scale = || CommandNode::argument("scale", &ArgumentType::String(StringType::Greedy));
     let edit_tail = || CommandNode::argument("edit", &ArgumentType::String(StringType::Greedy));
     let create_text = || CommandNode::argument("text", &ArgumentType::String(StringType::Greedy));
 
@@ -230,6 +232,13 @@ fn hologram_command() -> Command {
         ),
     )
     .then(CommandNode::literal("movehere").then(existing_name().execute(Handler::MoveHere)))
+    .then(
+        CommandNode::literal("scale").then(
+            scale()
+                .suggest(HologramSuggestions { editing: false })
+                .execute(Handler::Scale),
+        ),
+    )
     .then(CommandNode::literal("reload").execute(Handler::Reload))
 }
 
@@ -284,6 +293,7 @@ enum Handler {
     Delete,
     Move,
     MoveHere,
+    Scale,
     Reload,
 }
 
@@ -298,6 +308,7 @@ impl Handler {
             Self::Delete => Some("hologram.remove"),
             Self::Move => Some("hologram.edit.move_to"),
             Self::MoveHere => Some("hologram.edit.move_here"),
+            Self::Scale => Some("hologram.edit.scale"),
             Self::Reload => Some("admin"),
         }
     }
@@ -350,7 +361,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for Handler {
         }
         if matches!(
             self,
-            Self::Create | Self::Edit | Self::Delete | Self::Move | Self::MoveHere
+            Self::Create | Self::Edit | Self::Delete | Self::Move | Self::MoveHere | Self::Scale
         ) && bridge::with_state(|s| s.save_blocked)
         {
             error(
@@ -382,6 +393,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for Handler {
             Self::Delete => delete(&sender, &args),
             Self::Move => move_to(&sender, &server, &args).await,
             Self::MoveHere => move_here(&sender, &server, &args).await,
+            Self::Scale => scale(&sender, &server, &args).await,
             Self::Reload => reload(&sender, &server).await,
         }
     }
@@ -401,6 +413,7 @@ const HELP_TEXT: &[&str] = &[
     "- /hologram info <name> - Shows information about a hologram",
     "- /hologram move <name> <x> <y> <z> - Moves a hologram to the coordinates",
     "- /hologram movehere <name> - Moves a hologram to your position",
+    "- /hologram scale <name> <size> - Resizes a hologram; 1 is the normal size",
     "- /hologram reload - Reloads the config and all holograms",
     "",
     "Coordinates accept ~ (relative to the hologram) and ~~ (relative to you).",
@@ -858,6 +871,38 @@ async fn move_here(
     )
     .in_dimension(world.get_dimension());
     set_location(sender, server, data.name, location).await;
+    Ok(0)
+}
+
+async fn scale(
+    sender: &CommandSender,
+    server: &Server,
+    args: &ConsumedArgs,
+) -> pumpkin_plugin_api::Result<i32, CommandError> {
+    let (name, size) = crate::data::split_first(&arg_str(args, "scale").unwrap_or_default());
+    let Some(name) = name else {
+        error(sender, "Wrong usage: /hologram help");
+        return Ok(0);
+    };
+    let Some(mut data) = bridge::with_state(|s| s.get(&name).cloned()) else {
+        error(sender, &format!("Could not find hologram: '{name}'"));
+        return Ok(0);
+    };
+    let Some(size) = data::parse_scale(&size) else {
+        error(
+            sender,
+            &format!(
+                "The size must be a number from {} to {}",
+                data::MIN_SCALE,
+                data::MAX_SCALE
+            ),
+        );
+        return Ok(0);
+    };
+
+    data.scale = (size, size, size);
+    save_text(sender, server, &data).await;
+    success(sender, &format!("Changed the hologram size to x{size}"));
     Ok(0)
 }
 
