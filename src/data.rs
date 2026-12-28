@@ -39,6 +39,47 @@ impl Billboard {
     }
 }
 
+/// How items are posed, in the order of the client's display context IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ItemDisplay {
+    None,
+    ThirdPersonLeft,
+    ThirdPersonRight,
+    FirstPersonLeft,
+    FirstPersonRight,
+    Head,
+    Gui,
+    Ground,
+    #[default]
+    Fixed,
+}
+
+impl ItemDisplay {
+    pub const ALL: [(&'static str, Self); 9] = [
+        ("none", Self::None),
+        ("thirdperson_lefthand", Self::ThirdPersonLeft),
+        ("thirdperson_righthand", Self::ThirdPersonRight),
+        ("firstperson_lefthand", Self::FirstPersonLeft),
+        ("firstperson_righthand", Self::FirstPersonRight),
+        ("head", Self::Head),
+        ("gui", Self::Gui),
+        ("ground", Self::Ground),
+        ("fixed", Self::Fixed),
+    ];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.to_lowercase();
+        Self::ALL
+            .iter()
+            .find(|(name, _)| *name == raw)
+            .map(|(_, mode)| *mode)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL[self as usize].0
+    }
+}
+
 /// `org.bukkit.entity.TextDisplay.TextAlignment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextAlignment {
@@ -112,7 +153,7 @@ impl Location {
     }
 }
 
-/// One text hologram's complete state.
+/// One hologram's complete state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HologramData {
     pub name: String,
@@ -134,7 +175,14 @@ pub struct HologramData {
     pub brightness: Option<(i32, i32)>,
     pub billboard: Billboard,
 
+    /// The rows of the first page.
     pub text: Vec<String>,
+    pub more_pages: Vec<Vec<String>>,
+    /// Click actions, stored as written.
+    pub actions: Vec<String>,
+    /// Only players with this node see the hologram.
+    pub view_permission: Option<String>,
+    pub item_display: ItemDisplay,
     pub text_shadow: bool,
     pub see_through: bool,
     pub text_alignment: TextAlignment,
@@ -152,6 +200,10 @@ impl HologramData {
         let name = name.into();
         Self {
             text: vec![format!("Edit this line with /hologram edit {name}")],
+            more_pages: Vec::new(),
+            actions: Vec::new(),
+            view_permission: None,
+            item_display: ItemDisplay::Fixed,
             name,
             location,
             visibility_distance: -1,
@@ -170,6 +222,175 @@ impl HologramData {
             update_text_interval: -1,
             background: None,
         }
+    }
+
+    pub fn page_count(&self) -> usize {
+        1 + self.more_pages.len()
+    }
+
+    /// The rows of a page, counted from 0.
+    pub fn page(&self, page: usize) -> &[String] {
+        match page {
+            0 => &self.text,
+            page => self.more_pages.get(page - 1).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    pub fn page_mut(&mut self, page: usize) -> Option<&mut Vec<String>> {
+        match page {
+            0 => Some(&mut self.text),
+            page => self.more_pages.get_mut(page - 1),
+        }
+    }
+
+    /// Removes a page. The last remaining page stays.
+    pub fn remove_page(&mut self, page: usize) -> bool {
+        if self.more_pages.is_empty() || page >= self.page_count() {
+            return false;
+        }
+        if page == 0 {
+            self.text = self.more_pages.remove(0);
+        } else {
+            self.more_pages.remove(page - 1);
+        }
+        true
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = &String> {
+        self.text.iter().chain(self.more_pages.iter().flatten())
+    }
+
+    pub fn tallest_page(&self) -> f32 {
+        (0..self.page_count())
+            .map(|page| crate::rows::layout(self.page(page), self.scale).height)
+            .fold(0.0, f32::max)
+    }
+
+    pub fn sized(&self, size: f32) -> (f32, f32, f32) {
+        (
+            self.scale.0 * size,
+            self.scale.1 * size,
+            self.scale.2 * size,
+        )
+    }
+
+    /// Translation and scale of a block, which the client draws from its corner.
+    pub fn block_transform(&self, size: f32) -> ((f32, f32, f32), (f32, f32, f32)) {
+        let scale = self.sized(size);
+        let (x, y, z) = self.translation;
+        (
+            (x - scale.0 / 2.0, y - scale.1 / 2.0, z - scale.2 / 2.0),
+            scale,
+        )
+    }
+
+    /// Changes one display property from its command form.
+    pub fn set_property(&mut self, property: &str, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        let flag = || text::parse_bool(value).ok_or("Use true or false".to_string());
+        let numbers = |count: usize| {
+            let numbers: Option<Vec<f32>> = value
+                .split_whitespace()
+                .map(|word| word.parse::<f32>().ok().filter(|n| n.is_finite()))
+                .collect();
+            numbers
+                .filter(|numbers| numbers.len() == count)
+                .ok_or_else(|| match count {
+                    1 => "Use one number".to_string(),
+                    count => format!("Use {count} numbers"),
+                })
+        };
+        let default = value.eq_ignore_ascii_case("default");
+        match property.to_lowercase().as_str() {
+            "billboard" => {
+                let billboard = Billboard::parse(value);
+                if !billboard.as_str().eq_ignore_ascii_case(value) {
+                    return Err("Use center, fixed, vertical or horizontal".to_string());
+                }
+                self.billboard = billboard;
+            }
+            "alignment" => {
+                let alignment = TextAlignment::parse(value);
+                if !alignment.name().eq_ignore_ascii_case(value) {
+                    return Err("Use left, center or right".to_string());
+                }
+                self.text_alignment = alignment;
+            }
+            "background" => {
+                self.background =
+                    if default {
+                        None
+                    } else {
+                        Some(text::parse_background(Some(value)).ok_or(
+                            "Use default, transparent, a color name, #RRGGBB or #AARRGGBB",
+                        )?)
+                    };
+            }
+            "text_shadow" => self.text_shadow = flag()?,
+            "see_through" => self.see_through = flag()?,
+            "item_display" => {
+                self.item_display = ItemDisplay::parse(value).ok_or_else(|| {
+                    let names: Vec<_> = ItemDisplay::ALL.iter().map(|(name, _)| *name).collect();
+                    format!("Use one of: {}", names.join(", "))
+                })?;
+            }
+            "brightness" => {
+                self.brightness = if default {
+                    None
+                } else {
+                    let light = numbers(2)
+                        .ok()
+                        .filter(|light| light.iter().all(|l| (0.0..=15.0).contains(l)))
+                        .ok_or("Use default, or block and sky light from 0 to 15")?;
+                    Some((light[0] as i32, light[1] as i32))
+                };
+            }
+            "rotation" => {
+                let rotation = numbers(2)?;
+                self.location.yaw = rotation[0];
+                self.location.pitch = rotation[1];
+            }
+            "translation" => {
+                let offset = numbers(3)?;
+                self.translation = (offset[0], offset[1], offset[2]);
+            }
+            "shadow_radius" => self.shadow_radius = numbers(1)?[0].clamp(0.0, 64.0),
+            "shadow_strength" => self.shadow_strength = numbers(1)?[0].clamp(0.0, 64.0),
+            "visibility_distance" => {
+                self.visibility_distance = if default {
+                    -1
+                } else {
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|distance| (1..=1024).contains(distance))
+                        .ok_or("Use default or a distance from 1 to 1024 blocks")?
+                };
+            }
+            "update_interval" => {
+                self.update_text_interval = if default {
+                    -1
+                } else {
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|ticks| (2..=72_000).contains(ticks))
+                        .ok_or("Use default or 2 to 72000 ticks")?
+                };
+            }
+            "permission" => {
+                self.view_permission = match value {
+                    "" => return Err("Use none or a permission node".to_string()),
+                    value if value.eq_ignore_ascii_case("none") => None,
+                    value if value.contains(char::is_whitespace) => {
+                        return Err("A permission node has no spaces".to_string());
+                    }
+                    value => Some(value.to_string()),
+                };
+            }
+            _ => return Err(format!("Unknown property. Use: {}", PROPERTIES.join(", "))),
+        }
+        Ok(())
     }
 
     /// The configured visibility distance, or the config default when the
@@ -290,6 +511,29 @@ impl HologramData {
             "text".into(),
             Value::List(self.text.iter().map(|l| s(l)).collect()),
         ));
+        // Written only when used, so files of plain text holograms do not change.
+        let list = |lines: &[String]| Value::List(lines.iter().map(|l| s(l)).collect());
+        if !self.more_pages.is_empty() {
+            out.push((
+                "pages".into(),
+                Value::Map(
+                    self.more_pages
+                        .iter()
+                        .enumerate()
+                        .map(|(index, lines)| ((index + 2).to_string(), list(lines)))
+                        .collect(),
+                ),
+            ));
+        }
+        if !self.actions.is_empty() {
+            out.push(("actions".into(), list(&self.actions)));
+        }
+        if let Some(node) = &self.view_permission {
+            out.push(("view_permission".into(), s(node)));
+        }
+        if self.item_display != ItemDisplay::Fixed {
+            out.push(("item_display".into(), s(self.item_display.name())));
+        }
         out.push(("text_shadow".into(), b(self.text_shadow)));
         out.push(("see_through".into(), b(self.see_through)));
         out.push((
@@ -359,17 +603,23 @@ impl HologramData {
                 .unwrap_or(default)
         };
 
-        let mut text_lines: Vec<String> = section
-            .get("text")
-            .and_then(Value::as_list)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let list = |value: Option<&Value>| -> Vec<String> {
+            value
+                .and_then(Value::as_list)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut text_lines = list(section.get("text"));
+        let more_pages = match section.get("pages") {
+            Some(Value::Map(pages)) => pages.iter().map(|(_, lines)| list(Some(lines))).collect(),
+            _ => Vec::new(),
+        };
         if text_lines.is_empty() {
             // `TextHologramData.read:132-135`, including its own TODO about
             // whether this should be a failure.
@@ -434,6 +684,18 @@ impl HologramData {
                 .and_then(Value::as_str)
                 .map_or(Billboard::Center, Billboard::parse),
             text: text_lines,
+            more_pages,
+            actions: list(section.get("actions")),
+            view_permission: section
+                .get("view_permission")
+                .and_then(Value::as_str)
+                .filter(|node| !node.is_empty())
+                .map(str::to_string),
+            item_display: section
+                .get("item_display")
+                .and_then(Value::as_str)
+                .and_then(ItemDisplay::parse)
+                .unwrap_or_default(),
             text_shadow: b("text_shadow", false),
             see_through: b("see_through", false),
             text_alignment: section
@@ -449,6 +711,31 @@ impl HologramData {
             ),
         })
     }
+}
+
+/// The names [`HologramData::set_property`] knows.
+pub const PROPERTIES: [&str; 14] = [
+    "alignment",
+    "background",
+    "billboard",
+    "brightness",
+    "item_display",
+    "permission",
+    "rotation",
+    "see_through",
+    "shadow_radius",
+    "shadow_strength",
+    "text_shadow",
+    "translation",
+    "update_interval",
+    "visibility_distance",
+];
+
+/// Splits `name:2` into the name and a page counted from 0.
+pub fn split_page(name: &str) -> Option<(&str, usize)> {
+    let (name, page) = name.rsplit_once(':')?;
+    let page = page.parse::<usize>().ok().filter(|page| *page > 0)?;
+    Some((name, page - 1))
 }
 
 /// Resolves one coordinate argument, honouring the `~` / `~~` relative forms.
@@ -1042,5 +1329,87 @@ mod tests {
         assert_eq!(calculate_coordinate("NaN", 1.0, 2.0), None);
         assert_eq!(calculate_coordinate("~1e308", 1e308, 2.0), None);
         assert_eq!(calculate_coordinate("~", f64::INFINITY, 2.0), None);
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    fn sample() -> HologramData {
+        HologramData::new("board", Location::new("world", 0.0, 64.0, 0.0, 0.0, 0.0))
+    }
+
+    #[test]
+    fn display_settings_survive_a_round_trip() {
+        let mut data = sample();
+        data.text = vec!["#ITEM:diamond 1.5".into(), "&aHi: there".into()];
+        data.more_pages = vec![vec!["two".into(), String::new()], vec!["three".into()]];
+        data.actions = vec!["PERMISSION:vip &cNo".into(), "NEXT_PAGE".into()];
+        data.view_permission = Some("my:board".into());
+        data.item_display = ItemDisplay::Ground;
+        data.set_property("background", "red").unwrap();
+        let text = yaml::emit(&Value::Map(data.to_yaml()));
+        let read = HologramData::from_yaml("board", &yaml::parse(&text).unwrap(), |_| true);
+        assert_eq!(read.unwrap(), data);
+    }
+
+    #[test]
+    fn plain_holograms_keep_their_file_format() {
+        let keys: Vec<_> = sample().to_yaml().into_iter().map(|(key, _)| key).collect();
+        for key in ["pages", "actions", "view_permission", "item_display"] {
+            assert!(!keys.iter().any(|known| known == key));
+        }
+    }
+
+    #[test]
+    fn pages_are_removed_in_order() {
+        let mut data = sample();
+        assert!(!data.remove_page(0));
+        data.more_pages = vec![vec!["two".into()], vec!["three".into()]];
+        assert!(!data.remove_page(3));
+        assert!(data.remove_page(0));
+        assert_eq!(data.page(0), ["two"]);
+        assert!(data.remove_page(1));
+        assert_eq!(data.page_count(), 1);
+        assert!(data.page(5).is_empty());
+    }
+
+    #[test]
+    fn page_suffixes() {
+        assert_eq!(split_page("board:2"), Some(("board", 1)));
+        for name in ["board", "board:0", "board:x"] {
+            assert_eq!(split_page(name), None);
+        }
+    }
+
+    #[test]
+    fn properties_are_checked() {
+        let mut data = sample();
+        for (property, good, bad) in [
+            ("alignment", "LEFT", "up"),
+            ("background", "#80112233", "chartreuse"),
+            ("billboard", "fixed", "sideways"),
+            ("brightness", "15 0", "16 0"),
+            ("item_display", "ground", "sky"),
+            ("permission", "vip.board", "two words"),
+            ("rotation", "90 0", "90"),
+            ("see_through", "true", "yes"),
+            ("shadow_radius", "1.5", "NaN"),
+            ("shadow_strength", "2", ""),
+            ("text_shadow", "false", "1"),
+            ("translation", "0 1 0", "0 1"),
+            ("update_interval", "40", "1"),
+            ("visibility_distance", "64", "-5"),
+        ] {
+            assert!(PROPERTIES.contains(&property));
+            assert_eq!(data.set_property(property, good), Ok(()), "{property}");
+            let before = data.clone();
+            assert!(data.set_property(property, bad).is_err(), "{property}");
+            assert_eq!(data, before, "{property}");
+        }
+        assert_eq!(data.brightness, Some((15, 0)));
+        assert_eq!(data.location.yaw, 90.0);
+        assert!(data.set_property("nope", "1").is_err());
     }
 }

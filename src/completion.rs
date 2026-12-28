@@ -10,19 +10,54 @@ pub const EDITS: [&str; 5] = [
     "insertafter",
 ];
 
+/// Shorthands that add a row which is not text.
+pub const ROW_EDITS: [&str; 3] = ["additem", "addblock", "addspace"];
+
+/// The registry is far longer than a suggestion list can show.
+const MAX_ITEMS: usize = 100;
+
+/// Completes `<name> <option> [value]`, where values follow the option `add`.
+pub fn options(
+    input: &str,
+    holograms: &[(String, usize)],
+    options: &[&str],
+    values: &[&str],
+) -> (usize, Vec<String>) {
+    let start = word_start(input);
+    let previous: Vec<_> = input[..start].split_whitespace().collect();
+    let candidates: Vec<String> = match previous.as_slice() {
+        [] => holograms.iter().map(|(name, _)| name.clone()).collect(),
+        [_] => options.iter().map(|option| option.to_string()).collect(),
+        [_, "add"] => values.iter().map(|value| value.to_string()).collect(),
+        _ => Vec::new(),
+    };
+    (start, matching(candidates, &input[start..]))
+}
+
+fn word_start(input: &str) -> usize {
+    input
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8())
+}
+
+fn matching(candidates: Vec<String>, prefix: &str) -> Vec<String> {
+    let prefix = prefix.to_lowercase();
+    candidates
+        .into_iter()
+        .filter(|value| value.to_lowercase().starts_with(&prefix))
+        .collect()
+}
+
 pub fn suggestions(
     input: &str,
     editing: bool,
     holograms: &[(String, usize)],
     allowed_edits: &[&str],
 ) -> (usize, Vec<String>) {
-    let start = input
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(i, c)| i + c.len_utf8());
+    let start = word_start(input);
     let previous: Vec<_> = input[..start].split_whitespace().collect();
-    let prefix = input[start..].to_lowercase();
     let candidates: Vec<String> = match previous.as_slice() {
         [] => holograms.iter().map(|(name, _)| name.clone()).collect(),
         [name]
@@ -32,6 +67,15 @@ pub fn suggestions(
                     .any(|(known, _)| known.eq_ignore_ascii_case(name)) =>
         {
             allowed_edits.iter().map(|edit| edit.to_string()).collect()
+        }
+        [_, edit] if editing && edit.eq_ignore_ascii_case("additem") => {
+            let prefix = input[start..].to_lowercase();
+            crate::rows::item_names()
+                .skip(1)
+                .filter(|name| name.starts_with(&prefix))
+                .take(MAX_ITEMS)
+                .map(str::to_string)
+                .collect()
         }
         [name, edit]
             if editing
@@ -55,13 +99,7 @@ pub fn suggestions(
         }
         _ => Vec::new(),
     };
-    (
-        start,
-        candidates
-            .into_iter()
-            .filter(|value| value.to_lowercase().starts_with(&prefix))
-            .collect(),
-    )
+    (start, matching(candidates, &input[start..]))
 }
 
 #[cfg(test)]
@@ -75,6 +113,18 @@ mod tests {
             &[("spawn".into(), 2), ("欢迎".into(), 1)],
             &EDITS,
         )
+    }
+
+    #[test]
+    fn completes_items_and_options() {
+        assert_eq!(complete("spawn additem diamond_sw").1, ["diamond_sword"]);
+        assert_eq!(complete("spawn additem ").1.len(), MAX_ITEMS);
+        let holograms = [("spawn".to_string(), 2)];
+        let page = |input| options(input, &holograms, &["add", "remove"], &["PAGE:"]);
+        assert_eq!(page("sp").1, ["spawn"]);
+        assert_eq!(page("spawn r"), (6, vec!["remove".into()]));
+        assert_eq!(page("spawn add p").1, ["PAGE:"]);
+        assert!(page("spawn remove ").1.is_empty());
     }
 
     #[test]

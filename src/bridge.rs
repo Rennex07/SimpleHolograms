@@ -1,20 +1,25 @@
 //! Pumpkin entity and persistence integration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::Config;
 use crate::data::{Billboard, HologramData, LINE_WIDTH};
-use crate::text as textmod;
-use pumpkin_pie::PieClient;
-use pumpkin_pie::protocol::ResolvedLine;
+use crate::rows::{self, BlockRow, Part, PartKind};
 use pumpkin_plugin_api::display::TextAlignment as WitTextAlignment;
 use pumpkin_plugin_api::text::TextComponent;
 use pumpkin_plugin_api::{
-    BillboardMode, DisplayTransformation, Entity, EntityDisplayExt, EntityType, Quaternionf,
-    Server, Vector3f, World,
+    BillboardMode, DisplayTransformation, Entity, EntityDisplayExt, EntityType, ItemDisplayMode,
+    ItemStack, Quaternionf, Server, Vector3f, World,
 };
+
+/// Ticks between two runs of the refresh task.
+pub const REFRESH_TICKS: u64 = 2;
+/// Ticks between checks of who is in range, and the default text refresh.
+const SWEEP_TICKS: u64 = 20;
+/// Ticks between checks of the shared entities.
+const RECONCILE_TICKS: u64 = 100;
 
 /// Hidden, persistent entity marker used to remove leftovers after an unclean shutdown.
 const MARKER: &str = "[pumpkin-holograms]";
@@ -25,10 +30,13 @@ pub struct State {
     pub data_folder: PathBuf,
     /// Keyed by lowercased name, matching `HologramManagerImpl` (`:87`, `:96`).
     pub holograms: BTreeMap<String, HologramData>,
-    /// The live entity for each spawned hologram.
-    pub entities: BTreeMap<String, Entity>,
-    /// Last periodically resolved text; unchanged values do not resend metadata.
-    rendered: BTreeMap<String, String>,
+    /// The live entities of each shared hologram with their type IDs.
+    pub entities: BTreeMap<String, Vec<(i32, Entity)>>,
+    /// Ticks counted by the refresh task.
+    clock: u64,
+    next_sweep: u64,
+    /// When the text of each personalized hologram is resolved again.
+    next_text: BTreeMap<String, u64>,
     pub save_blocked: bool,
     pub dirty: bool,
 }
@@ -40,7 +48,9 @@ impl State {
             data_folder,
             holograms: BTreeMap::new(),
             entities: BTreeMap::new(),
-            rendered: BTreeMap::new(),
+            clock: 0,
+            next_sweep: 0,
+            next_text: BTreeMap::new(),
             save_blocked: false,
             dirty: false,
         }
@@ -107,12 +117,12 @@ pub fn world(server: &Server, name: &str) -> Option<World> {
 /// is not left with duplicates.
 pub fn remove_all_entities() {
     let owned = with_state(|s| {
-        s.rendered.clear();
         std::mem::take(&mut s.entities)
             .into_values()
+            .flatten()
             .collect::<Vec<_>>()
     });
-    for entity in owned {
+    for (_, entity) in owned {
         entity.remove();
     }
 }
@@ -138,27 +148,138 @@ pub fn sweep_marked_entities(server: &Server) -> usize {
     removed
 }
 
-/// Spawns the entity for `data` and applies every descriptor.
+/// Takes over shared entities that came back with their chunk, and removes marked entities that
+/// belong to no hologram.
+///
+/// A chunk that unloads saves its entities and loads them again as new ones with the same UUID, so
+/// the known handles go stale. After an unclean shutdown the chunk also holds the old entities.
+async fn reconcile(server: &Server) {
+    let mut returned = BTreeSet::new();
+    for world in server.get_all_worlds() {
+        for entity in world.get_entities() {
+            if entity
+                .get_custom_name()
+                .is_none_or(|name| name.get_text() != MARKER)
+            {
+                continue;
+            }
+            let uuid = format!("{:?}", entity.get_uuid());
+            let id = entity.get_id();
+            let stray = with_state(|s| {
+                for (key, owned) in &mut s.entities {
+                    for (_, known) in owned {
+                        if known.get_id() == id {
+                            return None;
+                        }
+                        if format!("{:?}", known.get_uuid()) == uuid {
+                            *known = entity;
+                            returned.insert(key.clone());
+                            return None;
+                        }
+                    }
+                }
+                Some(entity)
+            });
+            if let Some(stray) = stray {
+                stray.remove();
+            }
+        }
+    }
+    resync(server, returned).await;
+}
+
+/// Takes over the known shared entities that came back with their chunk. Pumpkin does not save the
+/// item of an item display, so this runs more often than [`reconcile`].
+async fn adopt_returned(server: &Server) {
+    let returned = with_state(|s| {
+        let mut returned = BTreeSet::new();
+        for (key, owned) in &mut s.entities {
+            if owned.iter().all(|(_, entity)| entity.is_valid()) {
+                continue;
+            }
+            let Some(world) = s
+                .holograms
+                .get(key)
+                .and_then(|data| location_world(server, &data.location))
+            else {
+                continue;
+            };
+            for (_, entity) in owned.iter_mut().filter(|(_, entity)| !entity.is_valid()) {
+                if let Some(current) = world.get_entity_by_uuid(entity.get_uuid()) {
+                    *entity = current;
+                    returned.insert(key.clone());
+                }
+            }
+        }
+        returned
+    });
+    resync(server, returned).await;
+}
+
+/// Applies the current data again, which may have changed while the chunk was unloaded.
+async fn resync(server: &Server, keys: BTreeSet<String>) {
+    for key in keys {
+        if let Some(data) = with_state(|s| s.holograms.get(&key).cloned()) {
+            sync(server, &data).await;
+        }
+    }
+}
+
+pub fn component(text: &str) -> TextComponent {
+    TextComponent::from_json(&crate::text::component_json(text))
+        .unwrap_or_else(|_| TextComponent::text(text))
+}
+
+/// Looks a block up in the server's registry.
+pub fn block_state(block: &BlockRow) -> Option<u16> {
+    pumpkin_plugin_api::host::world::resolve_block_state(&block.name, &block.properties)
+}
+
+/// The parts of a shared hologram, without blocks the server does not know.
+fn shared_parts(data: &HologramData) -> Vec<Part> {
+    let mut parts = rows::layout(&data.text, data.scale).parts;
+    parts.retain(|part| match &part.kind {
+        PartKind::Block(block) => block_state(block).is_some(),
+        _ => true,
+    });
+    parts
+}
+
+/// Spawns the entities for `data` and applies every descriptor.
 pub async fn spawn(
     server: &Server,
     data: &HologramData,
     default_visibility: i32,
-) -> Option<Entity> {
+) -> Option<Vec<(i32, Entity)>> {
     let world = location_world(server, &data.location)?;
-    let entity = world
-        .spawn_entity(EntityType::TextDisplay, data.location.position())
-        .await;
-
-    // Real entities tick, unlike upstream's packet-only displays.
-    entity.set_has_gravity(false);
-    entity.set_custom_name(TextComponent::text(MARKER));
-    entity.set_custom_name_visible(false);
-
-    apply(server, data, &entity, default_visibility).await;
-    Some(entity)
+    let mut entities = Vec::new();
+    for part in shared_parts(data) {
+        let entity = world
+            .spawn_entity(
+                match part.kind {
+                    PartKind::Text(_) => EntityType::TextDisplay,
+                    PartKind::Item(_) => EntityType::ItemDisplay,
+                    PartKind::Block(_) => EntityType::BlockDisplay,
+                },
+                part_position(data, &part),
+            )
+            .await;
+        // Real entities tick, unlike upstream's packet-only displays.
+        entity.set_has_gravity(false);
+        entity.set_custom_name(TextComponent::text(MARKER));
+        entity.set_custom_name_visible(false);
+        apply(server, data, &part, &entity, default_visibility).await;
+        entities.push((part.kind.entity_type(), entity));
+    }
+    Some(entities)
 }
 
-fn location_world(server: &Server, location: &crate::data::Location) -> Option<World> {
+fn part_position(data: &HologramData, part: &Part) -> (f64, f64, f64) {
+    let (x, y, z) = data.location.position();
+    (x, y + f64::from(part.offset), z)
+}
+
+pub fn location_world(server: &Server, location: &crate::data::Location) -> Option<World> {
     match &location.dimension {
         Some(dimension) => server
             .get_all_worlds()
@@ -168,17 +289,30 @@ fn location_world(server: &Server, location: &crate::data::Location) -> Option<W
     }
 }
 
-/// Pushes every descriptor value from `data` onto `entity`.
+/// Pushes every descriptor value from `data` onto the entity of one part.
 ///
-/// Mirrors `Hologram1_20_4.update` (`:89-188`) for the text-display subset.
-async fn apply(server: &Server, data: &HologramData, entity: &Entity, default_visibility: i32) {
-    let (Some(display), Some(text_display)) = (entity.as_display(), entity.as_text_display())
-    else {
-        tracing::warn!(
-            "hologram '{}' is not a text display; skipping update",
-            data.name
-        );
+/// Mirrors `Hologram1_20_4.update` (`:89-188`).
+async fn apply(
+    server: &Server,
+    data: &HologramData,
+    part: &Part,
+    entity: &Entity,
+    default_visibility: i32,
+) {
+    let Some(display) = entity.as_display() else {
+        tracing::warn!("hologram '{}' is not a display; skipping update", data.name);
         return;
+    };
+    let (translation, scale) = match &part.kind {
+        PartKind::Text(_) => (data.translation, data.scale),
+        PartKind::Item(item) => (data.translation, data.sized(item.size)),
+        PartKind::Block(block) => data.block_transform(block.size),
+    };
+    // A block that turned with the viewer would always show the same face.
+    let billboard = if matches!(part.kind, PartKind::Block(_)) {
+        Billboard::Fixed
+    } else {
+        data.billboard
     };
 
     // The original always sends an identity interpolation start and its own
@@ -187,7 +321,7 @@ async fn apply(server: &Server, data: &HologramData, entity: &Entity, default_vi
     display.set_interpolation_duration(0);
     display.set_interpolation_start(0);
 
-    display.set_billboard(match data.billboard {
+    display.set_billboard(match billboard {
         Billboard::Fixed => BillboardMode::Fixed,
         Billboard::Vertical => BillboardMode::Vertical,
         Billboard::Horizontal => BillboardMode::Horizontal,
@@ -196,14 +330,14 @@ async fn apply(server: &Server, data: &HologramData, entity: &Entity, default_vi
 
     display.set_transformation(DisplayTransformation {
         translation: Vector3f {
-            x: data.translation.0,
-            y: data.translation.1,
-            z: data.translation.2,
+            x: translation.0,
+            y: translation.1,
+            z: translation.2,
         },
         scale: Vector3f {
-            x: data.scale.0,
-            y: data.scale.1,
-            z: data.scale.2,
+            x: scale.0,
+            y: scale.1,
+            z: scale.2,
         },
         // Two identity quaternions, as the original passes
         // (`Hologram1_20_4.java:174-179`) — i.e. no display rotation.
@@ -234,47 +368,71 @@ async fn apply(server: &Server, data: &HologramData, entity: &Entity, default_vi
     // Position and rotation. Upstream uses `setPosRaw`/`setYRot`/`setXRot`
     // (`Hologram1_20_4:101-103`); on a real entity that is `teleport`.
     if let Some(world) = location_world(server, &data.location) {
-        entity.teleport(data.location.position(), world).await;
+        entity.teleport(part_position(data, part), world).await;
     }
     entity.set_rotation(data.location.yaw, data.location.pitch);
 
-    // Text (`Hologram1_20_4.update:106-148`, `Hologram.getShownText:350-358`).
-    text_display.set_line_width(LINE_WIDTH);
-    text_display.set_background(data.background_argb() as i32);
-    text_display.set_shadow(data.text_shadow);
-    text_display.set_see_through(data.see_through);
-    text_display.set_alignment(match data.text_alignment {
-        crate::data::TextAlignment::Left => WitTextAlignment::Left,
-        crate::data::TextAlignment::Right => WitTextAlignment::Right,
-        crate::data::TextAlignment::Center => WitTextAlignment::Center,
-    });
-
-    let joined = textmod::legacy_ampersand_to_section(&textmod::join_lines(&data.text));
-    let pie = PieClient::new();
-    let resolved = pie
-        .set_placeholders(None, &joined)
-        .await
-        .unwrap_or_else(|_| ResolvedLine {
-            text: joined.clone(),
-            unresolved: vec![],
-        });
-    text_display.set_text(TextComponent::from_legacy_string(&resolved.text));
-    if joined.to_ascii_lowercase().contains("%player_") {
-        tracing::warn!(
-            "Hologram '{}' uses a player placeholder, but shared holograms have no viewer. Use server-wide placeholders; per-viewer text is not supported.",
-            data.name
-        );
+    match &part.kind {
+        PartKind::Text(text) => {
+            let Some(display) = entity.as_text_display() else {
+                return;
+            };
+            // Text (`Hologram1_20_4.update:106-148`, `Hologram.getShownText:350-358`).
+            display.set_line_width(LINE_WIDTH);
+            display.set_background(data.background_argb() as i32);
+            display.set_shadow(data.text_shadow);
+            display.set_see_through(data.see_through);
+            display.set_alignment(match data.text_alignment {
+                crate::data::TextAlignment::Left => WitTextAlignment::Left,
+                crate::data::TextAlignment::Right => WitTextAlignment::Right,
+                crate::data::TextAlignment::Center => WitTextAlignment::Center,
+            });
+            display.set_text(component(text));
+        }
+        PartKind::Item(item) => {
+            let Some(display) = entity.as_item_display() else {
+                return;
+            };
+            let stack = ItemStack::new(&item.name, 1);
+            if item.model.is_some() {
+                stack.set_item_model(item.model.clone()).await;
+            }
+            if item.glint {
+                stack.set_enchantment_glint_override(Some(true)).await;
+            }
+            display.set_item(Some(stack)).await;
+            display.set_item_display_mode(item_mode(data.item_display));
+        }
+        PartKind::Block(block) => {
+            if let (Some(display), Some(state)) = (entity.as_block_display(), block_state(block)) {
+                display.set_block_state_id(state);
+            }
+        }
     }
-    with_state(|s| {
-        s.rendered.insert(State::key(&data.name), resolved.text);
-    });
 }
 
-/// Brings the world in line with `data`: spawns the entity if there is none,
-/// otherwise re-applies every descriptor.
+fn item_mode(mode: crate::data::ItemDisplay) -> ItemDisplayMode {
+    use crate::data::ItemDisplay as Mode;
+    match mode {
+        Mode::None => ItemDisplayMode::None,
+        Mode::ThirdPersonLeft => ItemDisplayMode::ThirdpersonLefthand,
+        Mode::ThirdPersonRight => ItemDisplayMode::ThirdpersonRighthand,
+        Mode::FirstPersonLeft => ItemDisplayMode::FirstpersonLefthand,
+        Mode::FirstPersonRight => ItemDisplayMode::FirstpersonRighthand,
+        Mode::Head => ItemDisplayMode::Head,
+        Mode::Gui => ItemDisplayMode::Gui,
+        Mode::Ground => ItemDisplayMode::Ground,
+        Mode::Fixed => ItemDisplayMode::Fixed,
+    }
+}
+
+/// Brings the world in line with `data`: spawns the entities if there are none or the rows need
+/// other ones, otherwise re-applies every descriptor.
 ///
 /// The single entry point every command path uses after mutating data.
 pub async fn sync(server: &Server, data: &HologramData) {
+    // Also for shared holograms, which may have been personalized before.
+    crate::packet::request_refresh();
     if crate::packet::personalized(data) {
         despawn(&data.name);
         return;
@@ -282,50 +440,113 @@ pub async fn sync(server: &Server, data: &HologramData) {
     let key = State::key(&data.name);
     let default_visibility = with_state(|s| s.config.visibility_distance);
 
-    let needs_spawn = with_state(|s| !s.entities.contains_key(&key));
-    if needs_spawn {
-        match spawn(server, data, default_visibility).await {
-            Some(entity) => {
-                with_state(|s| s.entities.insert(key, entity));
-            }
-            None => tracing::warn!(
-                "Could not create hologram '{}': world '{}' is not loaded",
-                data.name,
-                data.location.world
-            ),
+    let parts = shared_parts(data);
+    let mut entities = with_state(|s| s.entities.remove(&key));
+    if let Some(current) = &entities
+        && !current
+            .iter()
+            .map(|(kind, _)| *kind)
+            .eq(parts.iter().map(|part| part.kind.entity_type()))
+    {
+        for (_, entity) in entities.take().unwrap_or_default() {
+            entity.remove();
         }
-        return;
     }
-
-    let entity = with_state(|s| s.entities.remove(&key));
-    if let Some(entity) = entity {
-        apply(server, data, &entity, default_visibility).await;
-        with_state(|s| s.entities.insert(key, entity));
-    }
+    let entities = match entities {
+        Some(entities) => {
+            for ((_, entity), part) in entities.iter().zip(&parts) {
+                apply(server, data, part, entity, default_visibility).await;
+            }
+            entities
+        }
+        None => match spawn(server, data, default_visibility).await {
+            Some(entities) => entities,
+            None => {
+                tracing::warn!(
+                    "Could not create hologram '{}': world '{}' is not loaded",
+                    data.name,
+                    data.location.world
+                );
+                return;
+            }
+        },
+    };
+    with_state(|s| s.entities.insert(key, entities));
 }
 
-/// Reconcile per-viewer placeholder displays after plugins have loaded and as values change.
-pub async fn refresh_placeholders(server: &Server) {
-    let (personalized, distance) = with_state(|s| {
-        (
-            s.holograms
-                .values()
-                .filter(|d| crate::packet::personalized(d))
-                .cloned()
-                .collect(),
+/// Ticks between two text refreshes, or `None` when nothing in the hologram can change by itself.
+fn text_interval(data: &HologramData, config: &Config) -> Option<u64> {
+    let mut interval = None;
+    for row in data.rows().filter(|row| row.contains('%')) {
+        let own = u64::try_from(data.update_text_interval)
+            .ok()
+            .filter(|ticks| *ticks > 0)
+            .unwrap_or(SWEEP_TICKS);
+        let row = rows::animation_interval(row, &config.animations).map_or(own, |a| a.min(own));
+        interval = Some(interval.map_or(row, |known: u64| known.min(row)));
+    }
+    interval.or_else(|| data.view_permission.is_some().then_some(SWEEP_TICKS))
+}
+
+/// Redraws the holograms whose text is due, and checks who is in range once per second.
+pub async fn refresh(server: &Server) {
+    if with_state(|s| s.clock % RECONCILE_TICKS == 0) {
+        reconcile(server).await;
+    } else if with_state(|s| s.clock % SWEEP_TICKS == 0) {
+        adopt_returned(server).await;
+    }
+    let requested = crate::packet::take_request();
+    let work = with_state(|s| {
+        s.clock += REFRESH_TICKS;
+        let clock = s.clock;
+        let mut due = BTreeSet::new();
+        for (key, data) in &s.holograms {
+            if crate::packet::personalized(data)
+                && s.next_text.get(key).is_none_or(|next| *next <= clock)
+                && let Some(interval) = text_interval(data, &s.config)
+            {
+                s.next_text.insert(key.clone(), clock + interval);
+                due.insert(key.clone());
+            }
+        }
+        if !requested && due.is_empty() && clock < s.next_sweep {
+            return None;
+        }
+        s.next_sweep = clock + SWEEP_TICKS;
+        let holograms: Vec<_> = s
+            .holograms
+            .values()
+            .filter(|data| crate::packet::personalized(data))
+            .cloned()
+            .collect();
+        Some((
+            holograms,
+            due,
             s.config.visibility_distance,
-        )
+            s.config.animations.clone(),
+            clock,
+        ))
     });
-    crate::packet::refresh(server, personalized, distance).await;
+    let Some((holograms, due, default_distance, animations, clock)) = work else {
+        return;
+    };
+    crate::packet::refresh(
+        server,
+        crate::packet::Pass {
+            holograms: &holograms,
+            due: &due,
+            default_distance,
+            animations: &animations,
+            clock,
+        },
+    )
+    .await;
 }
 
-/// Despawns a hologram's entity and forgets it.
+/// Despawns a hologram's entities and forgets them.
 pub fn despawn(name: &str) {
-    let entity = with_state(|s| {
-        s.rendered.remove(&State::key(name));
-        s.entities.remove(&State::key(name))
-    });
-    if let Some(entity) = entity {
+    let entities = with_state(|s| s.entities.remove(&State::key(name)));
+    for (_, entity) in entities.into_iter().flatten() {
         entity.remove();
     }
 }
@@ -376,8 +597,10 @@ pub async fn load_from_disk(server: &Server, initial: bool) -> bool {
         remove_all_entities();
         sweep_marked_entities(server);
     }
+    crate::packet::request_refresh();
     with_state(|s| {
         s.holograms.clear();
+        s.next_text.clear();
         s.save_blocked = report.save_blocked;
         s.dirty = false;
     });
@@ -389,8 +612,8 @@ pub async fn load_from_disk(server: &Server, initial: bool) -> bool {
             continue;
         }
         match spawn(server, &data, default_visibility).await {
-            Some(entity) => with_state(|s| {
-                s.entities.insert(key.clone(), entity);
+            Some(entities) => with_state(|s| {
+                s.entities.insert(key.clone(), entities);
                 s.holograms.insert(key, data);
             }),
             None => {

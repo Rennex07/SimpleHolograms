@@ -1,5 +1,6 @@
 //! Plugin configuration, with upstream defaults for missing or invalid keys.
 
+use crate::rows::{Animation, Animations};
 use crate::yaml::{self, Value};
 
 /// The defaults in `FancyHologramsConfiguration.setOptions` (`:144-160`).
@@ -17,6 +18,7 @@ pub struct Config {
     /// Ticks between visibility sweeps upstream. Unused here — the server
     /// tracks entities — but kept so the key is not silently dropped.
     pub update_visibility_interval: i32,
+    pub animations: Animations,
 }
 
 impl Default for Config {
@@ -31,6 +33,7 @@ impl Default for Config {
             visibility_distance: 20,
             register_commands: true,
             update_visibility_interval: 100,
+            animations: Animations::new(),
         }
     }
 }
@@ -65,8 +68,38 @@ impl Config {
                 "update_visibility_interval",
                 d.update_visibility_interval,
             ),
+            animations: animations(&doc),
         }
     }
+}
+
+/// Reads `animations`, leaving out entries without frames.
+fn animations(doc: &Value) -> Animations {
+    let Some(Value::Map(entries)) = doc.get("animations") else {
+        return Animations::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(name, entry)| {
+            let frames: Vec<String> = entry
+                .get("frames")
+                .and_then(Value::as_list)?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let interval = u64::try_from(number(Some(entry), "interval", 20)).ok()?;
+            (!frames.is_empty()).then(|| {
+                (
+                    name.to_lowercase(),
+                    Animation {
+                        interval: interval.max(2),
+                        frames,
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 fn flag(node: Option<&Value>, key: &str, default: bool) -> bool {
@@ -118,6 +151,15 @@ register_commands: true
 
 # The interval at which hologram visibility is updated in ticks.
 update_visibility_interval: 100
+
+# Frames shown one after another by %animation:<name>% in a hologram line.
+# interval is in ticks, 20 per second, and at least 2.
+animations:
+  example:
+    interval: 10
+    frames:
+      - '<gradient:#55FFFF:#5555FF>Welcome</gradient>'
+      - '<gradient:#5555FF:#55FFFF>Welcome</gradient>'
 ";
 
 #[cfg(test)]
@@ -182,6 +224,19 @@ update_visibility_interval: 40
 
     #[test]
     fn the_shipped_default_file_parses_to_the_default_config() {
-        assert_eq!(Config::parse(DEFAULT_CONFIG), Config::default());
+        let mut config = Config::parse(DEFAULT_CONFIG);
+        let animations = std::mem::take(&mut config.animations);
+        assert_eq!(config, Config::default());
+        assert_eq!(animations["example"].interval, 10);
+        assert_eq!(animations["example"].frames.len(), 2);
+    }
+
+    #[test]
+    fn animations_without_frames_are_left_out() {
+        let config = Config::parse(
+            "animations:\n  Fast:\n    interval: 0\n    frames:\n      - 'a'\n  none:\n    interval: 5\n",
+        );
+        assert_eq!(config.animations.len(), 1);
+        assert_eq!(config.animations["fast"].interval, 2);
     }
 }
