@@ -493,6 +493,16 @@ pub fn calculate_coordinate(text: &str, origin: f64, caller: f64) -> Option<f64>
     coordinate.is_finite().then_some(coordinate)
 }
 
+/// The sizes `/hologram scale` accepts, where 1 is the normal size.
+pub const MIN_SCALE: f32 = 0.1;
+pub const MAX_SCALE: f32 = 100.0;
+
+/// Parses a hologram size, refusing anything outside [`MIN_SCALE`]..=[`MAX_SCALE`].
+pub fn parse_scale(text: &str) -> Option<f32> {
+    let size = text.trim().parse::<f32>().ok()?;
+    (MIN_SCALE..=MAX_SCALE).contains(&size).then_some(size)
+}
+
 /// Returns the zero-based starting offset and number of pages for a list page.
 pub fn page_bounds(count: usize, page: usize) -> Option<(usize, usize)> {
     let pages = count.div_ceil(10);
@@ -817,6 +827,17 @@ mod tests {
         assert_eq!(d.shadow_strength, 1.0);
         assert_eq!(d.update_text_interval, -1);
         assert!(d.persistent);
+    }
+
+    #[test]
+    fn scale_accepts_numbers_within_the_limits() {
+        assert_eq!(parse_scale("2"), Some(2.0));
+        assert_eq!(parse_scale(" 0.5 "), Some(0.5));
+        assert_eq!(parse_scale("0.1"), Some(MIN_SCALE));
+        assert_eq!(parse_scale("100"), Some(MAX_SCALE));
+        for text in ["", "big", "2 3", "0", "-1", "0.05", "100.5", "NaN", "inf"] {
+            assert_eq!(parse_scale(text), None, "{text}");
+        }
     }
 
     #[test]

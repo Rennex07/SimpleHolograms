@@ -23,9 +23,10 @@ When upgrading from `pumpkinhologram`, stop the server and copy its data from `p
 
 - `/hologram create <name> <text>` creates a text hologram.
 - `/hologram edit <name> addline|setline|removeline|insertbefore|insertafter ...` edits lines. Tab completion suggests existing names, permitted edit operations, and line numbers (including append positions and `insertafter 0`).
+- `/hologram scale <name> <size>` resizes a hologram. `1` is the normal size; sizes from `0.1` to `100` are accepted. It requires `SimpleHolograms:hologram.edit.scale`, which operators have by default.
 - `/hologram list [page]`, `info`, `move`, `movehere`, `delete` and `reload` manage holograms.
 
-Static holograms use shared text display entities. Text containing placeholders uses viewer-specific packets on Java Edition 26.4, with distance and dimension filtering and a one-second refresh. PumpkinPIE resolves placeholders in the context of each viewer. Bedrock personalized displays, view permissions, item/block/interactive holograms, PlaceholderAPI/MiniPlaceholders compatibility and display-property editing commands are not supported.
+Static holograms use shared text display entities. Text containing placeholders uses viewer-specific packets on Java Edition 26.4, with distance and dimension filtering and a one-second refresh. PumpkinPIE resolves placeholders in the context of each viewer. Bedrock personalized displays, view permissions, item/block/interactive holograms, PlaceholderAPI/MiniPlaceholders compatibility and commands for other display properties are not supported.
 
 ## Build
 
