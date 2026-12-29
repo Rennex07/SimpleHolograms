@@ -36,7 +36,8 @@ pub struct State {
     clock: u64,
     next_sweep: u64,
     /// When the text of each personalized hologram is resolved again.
-    next_text: BTreeMap<String, u64>,
+    pub next_text: BTreeMap<String, u64>,
+    pub server: Option<Server>,
     pub save_blocked: bool,
     pub dirty: bool,
 }
@@ -51,6 +52,7 @@ impl State {
             clock: 0,
             next_sweep: 0,
             next_text: BTreeMap::new(),
+            server: None,
             save_blocked: false,
             dirty: false,
         }
@@ -361,9 +363,7 @@ async fn apply(
     // View range is a client multiplier, not a per-player distance gate.
     display.set_view_range(data.effective_visibility_distance(default_visibility) as f32);
 
-    if let Some(brightness) = data.brightness_argb() {
-        display.set_brightness(brightness);
-    }
+    display.set_brightness(data.brightness_argb().unwrap_or(-1));
 
     // Position and rotation. Upstream uses `setPosRaw`/`setYRot`/`setXRot`
     // (`Hologram1_20_4:101-103`); on a real entity that is `teleport`.

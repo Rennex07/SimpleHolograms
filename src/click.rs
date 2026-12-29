@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use pumpkin_plugin_api::events::PlayerInteractUnknownEntityEvent;
+use pumpkin_plugin_api::host::event::EntityInteractionAction;
 use pumpkin_plugin_api::{EventHandler, EventRef, Player, Server};
 
 use crate::data::HologramData;
@@ -21,8 +22,14 @@ static LAST: Mutex<BTreeMap<u64, Instant>> = Mutex::new(BTreeMap::new());
 pub struct ClickHandler;
 
 impl EventHandler<PlayerInteractUnknownEntityEvent> for ClickHandler {
-    async fn handle(&self, server: Server, event: EventRef<'_, PlayerInteractUnknownEntityEvent>) {
-        let Ok(event) = event.get() else { return };
+    async fn handle(
+        &self,
+        server: Server,
+        event_ref: EventRef<'_, PlayerInteractUnknownEntityEvent>,
+    ) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let Some(java) = event.player.as_java() else {
             return;
         };
@@ -30,6 +37,13 @@ impl EventHandler<PlayerInteractUnknownEntityEvent> for ClickHandler {
         let Some(key) = packet::clicked(connection, event.entity_id) else {
             return;
         };
+        if event.action == EntityInteractionAction::Attack {
+            // Cancel attacks on client-side hologram hitboxes so Pumpkin does not kick the player
+            // for attacking an unknown entity, and do not fire right-click actions.
+            event.cancelled = true;
+            let _ = event_ref.set(event);
+            return;
+        }
         {
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();

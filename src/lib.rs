@@ -8,6 +8,7 @@ mod click;
 pub mod completion;
 pub mod config;
 pub mod data;
+pub mod ipc;
 mod packet;
 pub mod rows;
 pub mod store;
@@ -119,6 +120,7 @@ impl Plugin for HologramPlugin {
             tracing::info!("Removed {swept} hologram entities left over from a previous run");
         }
         bridge::load_from_disk(&server, true).await;
+        bridge::with_state(|s| s.server = Some(server));
         context.register_event_handler::<pumpkin_plugin_api::events::PlayerInteractUnknownEntityEvent, _>(
             click::ClickHandler,
             pumpkin_plugin_api::events::EventPriority::Normal,
@@ -150,9 +152,18 @@ impl Plugin for HologramPlugin {
             bridge::save_to_disk();
         }
         packet::clear(&context.get_server()).await;
+        bridge::with_state(|s| s.server = None);
         bridge::remove_all_entities();
         tracing::info!("SimpleHolograms disabled");
         Ok(())
+    }
+
+    async fn handle_ipc_message(
+        &self,
+        _sender: pumpkin_plugin_api::ipc::PluginId,
+        message: pumpkin_plugin_api::ipc::IpcMessage,
+    ) -> std::result::Result<pumpkin_plugin_api::ipc::IpcMessage, String> {
+        ipc::handle(&message).await
     }
 }
 
@@ -1107,11 +1118,16 @@ async fn page(
             } else {
                 line_text(&value)
             };
-            if let Some(message) = row_error(&text) {
+            let lines: Vec<String> = text
+                .replace("\\n", "\n")
+                .split('\n')
+                .map(str::to_string)
+                .collect();
+            if let Some(message) = lines.iter().find_map(|line| row_error(line)) {
                 error(sender, &message);
                 return Ok(0);
             }
-            data.more_pages.push(vec![text]);
+            data.more_pages.push(lines);
             save_text(sender, server, &data).await;
             success(sender, &format!("Added page {}", count + 1));
         }
