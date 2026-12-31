@@ -1,8 +1,6 @@
 //! YAML subset for plugin files: nested maps, scalar sequences, comments and null.
 //! Scalars remain text until interpreted by the consumer.
 
-use std::fmt::Write as _;
-
 /// A parsed YAML node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -134,9 +132,9 @@ fn parse_block(
         let (line_no, _, text) = &lines[i];
         let (key, value_text) =
             split_key(text).ok_or_else(|| format!("line {line_no}: expected `key: value`"))?;
-        let key = unquote(&key)?;
+        let key = unquote(key)?;
 
-        let value_text = strip_inline_comment(&value_text);
+        let value_text = strip_inline_comment(value_text);
         if !value_text.trim().is_empty() {
             let value = match value_text.trim() {
                 "{}" => Value::Map(Vec::new()),
@@ -176,21 +174,16 @@ fn parse_block(
 }
 
 /// Splits `key: value`, returning `None` when there is no `: ` separator.
-///
-/// Returns owned halves: the value half may need to have its leading spaces
-/// trimmed, and borrowing a freshly built `String` would not outlive the call.
-fn split_key(text: &str) -> Option<(String, String)> {
+fn split_key(text: &str) -> Option<(&str, &str)> {
     let mut in_single = false;
-    let chars: Vec<char> = text.chars().collect();
-    for (i, ch) in chars.iter().enumerate() {
-        match ch {
-            '\'' => in_single = !in_single,
-            ':' if !in_single => {
-                let rest: String = chars[i + 1..].iter().collect();
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'\'' => in_single = !in_single,
+            b':' if !in_single => {
+                let rest = &text[i + 1..];
                 // A `:` only separates a key when followed by a space or EOL.
                 if rest.is_empty() || rest.starts_with(' ') {
-                    let key: String = chars[..i].iter().collect();
-                    return Some((key, rest.trim_start().to_string()));
+                    return Some((&text[..i], rest.trim_start()));
                 }
             }
             _ => {}
@@ -205,19 +198,20 @@ fn split_key(text: &str) -> Option<(String, String)> {
 /// whitespace, per the YAML spec. That rule is what turns an unquoted
 /// `#c8ff5555` background into a null on the way back in — see the note on
 /// [`Value::is_null`].
-fn strip_inline_comment(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
+fn strip_inline_comment(value: &str) -> &str {
     let mut in_single = false;
-    for (i, ch) in chars.iter().enumerate() {
+    let mut prev_ws = true;
+    for (i, ch) in value.char_indices() {
         match ch {
-            '\'' => in_single = !in_single,
-            '#' if !in_single && (i == 0 || chars[i - 1].is_whitespace()) => {
-                return chars[..i].iter().collect();
+            '\'' => {
+                in_single = !in_single;
+                prev_ws = false;
             }
-            _ => {}
+            '#' if !in_single && prev_ws => return &value[..i],
+            _ => prev_ws = ch.is_whitespace(),
         }
     }
-    value.to_string()
+    value
 }
 
 /// Removes single-quote wrapping, resolving `''` as a literal quote.
@@ -308,8 +302,28 @@ fn needs_quoting(s: &str) -> bool {
     })
 }
 
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn write_pad(out: &mut String, mut indent: usize) {
+    const SPACES: &str = "                                ";
+    while indent > 0 {
+        let take = indent.min(SPACES.len());
+        out.push_str(&SPACES[..take]);
+        indent -= take;
+    }
+}
+
+fn write_scalar(out: &mut String, s: &str) {
+    if needs_quoting(s) {
+        out.push('\'');
+        for (i, part) in s.split('\'').enumerate() {
+            if i > 0 {
+                out.push_str("''");
+            }
+            out.push_str(part);
+        }
+        out.push('\'');
+    } else {
+        out.push_str(s);
+    }
 }
 
 /// Renders a [`Value`] as a YAML document, with no trailing newline.
@@ -320,26 +334,17 @@ pub fn emit(value: &Value) -> String {
 }
 
 fn emit_into(value: &Value, indent: usize, out: &mut String) {
-    let pad = " ".repeat(indent);
     match value {
         Value::Scalar(s) => {
-            if needs_quoting(s) {
-                let _ = write!(out, "{pad}{}", quote(s));
-            } else {
-                let _ = write!(out, "{pad}{s}");
-            }
+            write_pad(out, indent);
+            write_scalar(out, s);
         }
         Value::List(items) => {
             for item in items {
-                let _ = write!(out, "{pad}- ");
+                write_pad(out, indent);
+                out.push_str("- ");
                 match item {
-                    Value::Scalar(s) => {
-                        if needs_quoting(s) {
-                            let _ = write!(out, "{}", quote(s));
-                        } else {
-                            let _ = write!(out, "{s}");
-                        }
-                    }
+                    Value::Scalar(s) => write_scalar(out, s),
                     other => {
                         out.push('\n');
                         emit_into(other, indent + 2, out);
@@ -351,39 +356,26 @@ fn emit_into(value: &Value, indent: usize, out: &mut String) {
         }
         Value::Map(entries) => {
             for (key, child) in entries {
-                let key_text = if needs_quoting(key) {
-                    quote(key)
-                } else {
-                    key.clone()
-                };
+                write_pad(out, indent);
+                write_scalar(out, key);
                 match child {
                     Value::Scalar(s) => {
-                        let rendered = if needs_quoting(s) {
-                            quote(s)
-                        } else {
-                            s.clone()
-                        };
-                        let _ = write!(out, "{pad}{key_text}: {rendered}");
+                        out.push_str(": ");
+                        write_scalar(out, s);
                     }
                     Value::List(items) if items.is_empty() => {
-                        let _ = write!(out, "{pad}{key_text}:");
+                        out.push(':');
                     }
                     Value::List(_) => {
-                        let _ = write!(out, "{pad}{key_text}:");
-                        out.push('\n');
-                        let mut nested = String::new();
-                        emit_into(child, indent, &mut nested);
-                        out.push_str(&nested);
+                        out.push_str(":\n");
+                        emit_into(child, indent, out);
                     }
                     Value::Map(inner) if inner.is_empty() => {
-                        let _ = write!(out, "{pad}{key_text}: {{}}");
+                        out.push_str(": {}");
                     }
                     Value::Map(_) => {
-                        let _ = write!(out, "{pad}{key_text}:");
-                        out.push('\n');
-                        let mut nested = String::new();
-                        emit_into(child, indent + 2, &mut nested);
-                        out.push_str(&nested);
+                        out.push_str(":\n");
+                        emit_into(child, indent + 2, out);
                     }
                 }
                 out.push('\n');
@@ -536,5 +528,53 @@ holograms:
     #[test]
     fn rejects_tab_indentation() {
         assert!(parse("a:\n\tb: 1\n").is_err());
+    }
+
+    #[test]
+    fn split_key_and_comments_handle_quotes_and_utf8() {
+        assert_eq!(
+            split_key("'a: b': 'c # d' # trailing"),
+            Some(("'a: b'", "'c # d' # trailing"))
+        );
+        assert_eq!(split_key("café: value"), Some(("café", "value")));
+        assert_eq!(split_key("minecraft:stone"), None);
+        assert_eq!(split_key("trailing:"), Some(("trailing", "")));
+        assert_eq!(strip_inline_comment("'#keep' # drop"), "'#keep' ");
+        assert_eq!(strip_inline_comment("café\u{00A0}# drop"), "café\u{00A0}");
+        assert_eq!(strip_inline_comment("# whole"), "");
+        assert_eq!(strip_inline_comment("foo#bar"), "foo#bar");
+    }
+
+    #[test]
+    fn emit_matches_nested_layout_and_round_trips_utf8() {
+        let doc = "\
+version: 2
+holograms:
+  café:
+    type: TEXT
+    text:
+    - 'héllo: #world'
+    - 'it''s fine'
+    null_val:
+    empty_list: []
+    empty_map: {}
+";
+        let parsed = parse(doc).unwrap();
+        let emitted = emit(&parsed);
+        assert_eq!(
+            emitted,
+            "version: 2\nholograms:\n  café:\n    type: TEXT\n    text:\n    - 'héllo: #world'\n    - 'it''s fine'\n    null_val: ''\n    empty_list:\n    empty_map: {}"
+        );
+        // `null_val: ''` and `empty_list:` both parse back as empty scalars (null).
+        assert_eq!(
+            parse(&emitted).unwrap().get("version"),
+            parsed.get("version")
+        );
+        assert_eq!(
+            get(&parse(&emitted).unwrap(), "holograms.café.text"),
+            get(&parsed, "holograms.café.text")
+        );
+        assert!(get(&parse(&emitted).unwrap(), "holograms.café.null_val").is_null());
+        assert!(get(&parse(&emitted).unwrap(), "holograms.café.empty_list").is_null());
     }
 }

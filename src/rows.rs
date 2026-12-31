@@ -1,6 +1,7 @@
 //! Hologram rows, their placement, animations and click actions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 /// Item names of Minecraft 26.4, where the line number is the network ID.
 const ITEMS: &str = include_str!("items.txt");
@@ -39,10 +40,19 @@ pub fn item_names() -> impl Iterator<Item = &'static str> {
     ITEMS.lines()
 }
 
+fn item_ids() -> &'static HashMap<&'static str, i32> {
+    static INDEX: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        ITEMS
+            .lines()
+            .enumerate()
+            .filter_map(|(id, name)| i32::try_from(id).ok().map(|id| (name, id)))
+            .collect()
+    })
+}
+
 fn item_id(name: &str) -> Option<i32> {
-    item_names()
-        .position(|known| known == name)
-        .and_then(|id| i32::try_from(id).ok())
+    item_ids().get(name).copied()
 }
 
 fn tagged<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
@@ -401,6 +411,22 @@ mod tests {
         assert_eq!(item_id("stone"), Some(1));
         assert_eq!(item_names().count(), 1686);
         assert!(parse("#ITEM:air").is_err());
+    }
+
+    #[test]
+    fn item_id_index_matches_every_registry_line() {
+        let mut count = 0;
+        for (idx, name) in ITEMS.lines().enumerate() {
+            assert_eq!(
+                item_id(name),
+                i32::try_from(idx).ok(),
+                "mismatch for {name}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, item_ids().len());
+        assert_eq!(item_id("Stone"), None);
+        assert_eq!(item_id("does_not_exist"), None);
     }
 
     #[test]

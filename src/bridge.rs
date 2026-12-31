@@ -20,6 +20,8 @@ pub const REFRESH_TICKS: u64 = 2;
 const SWEEP_TICKS: u64 = 20;
 /// Ticks between checks of the shared entities.
 const RECONCILE_TICKS: u64 = 100;
+/// Ticks before a coalesced dirty save flushes to disk (1 second at 20 TPS).
+pub const SAVE_DEBOUNCE_TICKS: u64 = 20;
 
 /// Hidden, persistent entity marker used to remove leftovers after an unclean shutdown.
 const MARKER: &str = "[pumpkin-holograms]";
@@ -40,6 +42,7 @@ pub struct State {
     pub server: Option<Server>,
     pub save_blocked: bool,
     pub dirty: bool,
+    save_due: Option<u64>,
 }
 
 impl State {
@@ -55,6 +58,32 @@ impl State {
             server: None,
             save_blocked: false,
             dirty: false,
+            save_due: None,
+        }
+    }
+
+    /// Marks the state dirty and schedules a coalesced disk flush when `save_on_changed`
+    /// is enabled (or always when `force` is true, e.g. for IPC mutations).
+    pub fn mark_dirty_for_save(&mut self, force: bool) {
+        self.dirty = true;
+        if force || self.config.save_on_changed {
+            self.save_due
+                .get_or_insert(self.clock + SAVE_DEBOUNCE_TICKS);
+        }
+    }
+
+    /// Whether a coalesced disk save is currently queued.
+    pub fn has_pending_save(&self) -> bool {
+        self.dirty && self.save_due.is_some()
+    }
+
+    /// Clears and returns `true` when a queued coalesced save is due at the current tick.
+    pub fn take_due_save(&mut self) -> bool {
+        if self.dirty && self.save_due.is_some_and(|due| self.clock >= due) {
+            self.save_due = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -150,64 +179,46 @@ pub fn sweep_marked_entities(server: &Server) -> usize {
     removed
 }
 
-/// Takes over shared entities that came back with their chunk, and removes marked entities that
-/// belong to no hologram.
-///
-/// A chunk that unloads saves its entities and loads them again as new ones with the same UUID, so
-/// the known handles go stale. After an unclean shutdown the chunk also holds the old entities.
-async fn reconcile(server: &Server) {
-    let mut returned = BTreeSet::new();
-    for world in server.get_all_worlds() {
-        for entity in world.get_entities() {
-            if entity
-                .get_custom_name()
-                .is_none_or(|name| name.get_text() != MARKER)
-            {
-                continue;
-            }
-            let uuid = format!("{:?}", entity.get_uuid());
-            let id = entity.get_id();
-            let stray = with_state(|s| {
-                for (key, owned) in &mut s.entities {
-                    for (_, known) in owned {
-                        if known.get_id() == id {
-                            return None;
-                        }
-                        if format!("{:?}", known.get_uuid()) == uuid {
-                            *known = entity;
-                            returned.insert(key.clone());
-                            return None;
-                        }
-                    }
-                }
-                Some(entity)
-            });
-            if let Some(stray) = stray {
-                stray.remove();
-            }
-        }
-    }
-    resync(server, returned).await;
+fn uuid_key(uuid: pumpkin_plugin_api::uuid::Uuid) -> (u64, u64) {
+    (uuid.high, uuid.low)
 }
 
-/// Takes over the known shared entities that came back with their chunk. Pumpkin does not save the
-/// item of an item display, so this runs more often than [`reconcile`].
-async fn adopt_returned(server: &Server) {
+/// Checks tracked shared entities via `get_entity_by_uuid` and takes over any handle that came
+/// back with its chunk. Full `world.get_entities()` sweeps are reserved for load/reload.
+async fn adopt_tracked(server: &Server, only_invalid: bool) {
+    if with_state(|s| s.entities.is_empty()) {
+        return;
+    }
     let returned = with_state(|s| {
         let mut returned = BTreeSet::new();
+        let mut world_cache: BTreeMap<(String, Option<String>), Option<World>> = BTreeMap::new();
         for (key, owned) in &mut s.entities {
-            if owned.iter().all(|(_, entity)| entity.is_valid()) {
+            if only_invalid && owned.iter().all(|(_, entity)| entity.is_valid()) {
                 continue;
             }
-            let Some(world) = s
-                .holograms
-                .get(key)
-                .and_then(|data| location_world(server, &data.location))
+            let Some(location) = s.holograms.get(key).map(|data| &data.location) else {
+                continue;
+            };
+            let cache_key = (location.world.clone(), location.dimension.clone());
+            let Some(world) = world_cache
+                .entry(cache_key)
+                .or_insert_with(|| location_world(server, location))
+                .as_ref()
             else {
                 continue;
             };
-            for (_, entity) in owned.iter_mut().filter(|(_, entity)| !entity.is_valid()) {
-                if let Some(current) = world.get_entity_by_uuid(entity.get_uuid()) {
+            for (_, entity) in owned.iter_mut() {
+                let valid = entity.is_valid();
+                if only_invalid && valid {
+                    continue;
+                }
+                let known_uuid = entity.get_uuid();
+                let known_key = uuid_key(known_uuid);
+                let known_id = entity.get_id();
+                if let Some(current) = world.get_entity_by_uuid(known_uuid)
+                    && uuid_key(current.get_uuid()) == known_key
+                    && (!valid || current.get_id() != known_id)
+                {
                     *entity = current;
                     returned.insert(key.clone());
                 }
@@ -216,6 +227,17 @@ async fn adopt_returned(server: &Server) {
         returned
     });
     resync(server, returned).await;
+}
+
+/// Reconciles tracked shared entities against their worlds without scanning every entity.
+async fn reconcile(server: &Server) {
+    adopt_tracked(server, false).await;
+}
+
+/// Takes over the known shared entities that came back with their chunk. Pumpkin does not save the
+/// item of an item display, so this runs more often than [`reconcile`].
+async fn adopt_returned(server: &Server) {
+    adopt_tracked(server, true).await;
 }
 
 /// Applies the current data again, which may have changed while the chunk was unloaded.
@@ -270,7 +292,16 @@ pub async fn spawn(
         entity.set_has_gravity(false);
         entity.set_custom_name(TextComponent::text(MARKER));
         entity.set_custom_name_visible(false);
-        apply(server, data, &part, &entity, default_visibility).await;
+        apply(
+            server,
+            data,
+            &part,
+            &entity,
+            Some(&world),
+            false,
+            default_visibility,
+        )
+        .await;
         entities.push((part.kind.entity_type(), entity));
     }
     Some(entities)
@@ -299,6 +330,8 @@ async fn apply(
     data: &HologramData,
     part: &Part,
     entity: &Entity,
+    target_world: Option<&World>,
+    ensure_position: bool,
     default_visibility: i32,
 ) {
     let Some(display) = entity.as_display() else {
@@ -367,8 +400,18 @@ async fn apply(
 
     // Position and rotation. Upstream uses `setPosRaw`/`setYRot`/`setXRot`
     // (`Hologram1_20_4:101-103`); on a real entity that is `teleport`.
-    if let Some(world) = location_world(server, &data.location) {
-        entity.teleport(part_position(data, part), world).await;
+    if ensure_position && let Some(target_world) = target_world {
+        let target_pos = part_position(data, part);
+        let entity_world = entity.get_world();
+        let same_world = entity_world.get_id() == target_world.get_id()
+            && entity_world.get_dimension() == target_world.get_dimension();
+        if !same_world {
+            if let Some(world) = location_world(server, &data.location) {
+                entity.teleport(target_pos, world).await;
+            }
+        } else if entity.get_position() != target_pos {
+            entity.teleport(target_pos, entity_world).await;
+        }
     }
     entity.set_rotation(data.location.yaw, data.location.pitch);
 
@@ -454,8 +497,18 @@ pub async fn sync(server: &Server, data: &HologramData) {
     }
     let entities = match entities {
         Some(entities) => {
+            let target_world = location_world(server, &data.location);
             for ((_, entity), part) in entities.iter().zip(&parts) {
-                apply(server, data, part, entity, default_visibility).await;
+                apply(
+                    server,
+                    data,
+                    part,
+                    entity,
+                    target_world.as_ref(),
+                    true,
+                    default_visibility,
+                )
+                .await;
             }
             entities
         }
@@ -488,17 +541,20 @@ fn text_interval(data: &HologramData, config: &Config) -> Option<u64> {
     interval.or_else(|| data.view_permission.is_some().then_some(SWEEP_TICKS))
 }
 
-/// Redraws the holograms whose text is due, and checks who is in range once per second.
+/// Redraws the holograms whose text is due, flushes coalesced saves, and checks who is in range
+/// once per second.
 pub async fn refresh(server: &Server) {
-    if with_state(|s| s.clock % RECONCILE_TICKS == 0) {
+    let tick = with_state(|s| s.clock);
+    if tick.is_multiple_of(RECONCILE_TICKS) {
         reconcile(server).await;
-    } else if with_state(|s| s.clock % SWEEP_TICKS == 0) {
+    } else if tick.is_multiple_of(SWEEP_TICKS) {
         adopt_returned(server).await;
     }
     let requested = crate::packet::take_request();
-    let work = with_state(|s| {
+    let (flush_save, work) = with_state(|s| {
         s.clock += REFRESH_TICKS;
         let clock = s.clock;
+        let flush_save = s.take_due_save();
         let mut due = BTreeSet::new();
         for (key, data) in &s.holograms {
             if crate::packet::personalized(data)
@@ -509,38 +565,73 @@ pub async fn refresh(server: &Server) {
                 due.insert(key.clone());
             }
         }
-        if !requested && due.is_empty() && clock < s.next_sweep {
-            return None;
+        let full_pass = requested || clock >= s.next_sweep;
+        if !full_pass && due.is_empty() {
+            return (flush_save, None);
         }
-        s.next_sweep = clock + SWEEP_TICKS;
-        let holograms: Vec<_> = s
-            .holograms
-            .values()
-            .filter(|data| crate::packet::personalized(data))
-            .cloned()
-            .collect();
-        Some((
-            holograms,
-            due,
-            s.config.visibility_distance,
-            s.config.animations.clone(),
-            clock,
-        ))
+        if full_pass {
+            s.next_sweep = clock + SWEEP_TICKS;
+        }
+        let holograms: Vec<_> = if full_pass {
+            s.holograms
+                .iter()
+                .filter(|(_, data)| crate::packet::personalized(data))
+                .map(|(key, data)| crate::packet::Entry {
+                    key: key.clone(),
+                    data: data.clone(),
+                })
+                .collect()
+        } else {
+            due.iter()
+                .filter_map(|key| {
+                    s.holograms
+                        .get(key)
+                        .filter(|data| crate::packet::personalized(data))
+                        .map(|data| crate::packet::Entry {
+                            key: key.clone(),
+                            data: data.clone(),
+                        })
+                })
+                .collect()
+        };
+        (
+            flush_save,
+            Some((
+                holograms,
+                due,
+                full_pass,
+                s.config.visibility_distance,
+                s.config.animations.clone(),
+                clock,
+            )),
+        )
     });
-    let Some((holograms, due, default_distance, animations, clock)) = work else {
+    if flush_save {
+        save_to_disk();
+    }
+    let Some((holograms, due, full_pass, default_distance, animations, clock)) = work else {
         return;
     };
+    if holograms.is_empty() && !crate::packet::has_active_state() {
+        return;
+    }
     crate::packet::refresh(
         server,
         crate::packet::Pass {
             holograms: &holograms,
             due: &due,
+            full_pass,
             default_distance,
             animations: &animations,
             clock,
         },
     )
     .await;
+}
+
+/// Marks state dirty and schedules a coalesced disk save.
+pub fn mark_dirty_for_save(force: bool) {
+    with_state(|s| s.mark_dirty_for_save(force));
 }
 
 /// Despawns a hologram's entities and forgets them.
@@ -603,6 +694,7 @@ pub async fn load_from_disk(server: &Server, initial: bool) -> bool {
         s.next_text.clear();
         s.save_blocked = report.save_blocked;
         s.dirty = false;
+        s.save_due = None;
     });
     let default_visibility = with_state(|s| s.config.visibility_distance);
     for data in report.holograms {
@@ -650,7 +742,10 @@ pub fn save_to_disk() -> bool {
     });
     match crate::store::save(&path, &holograms) {
         Ok(()) => {
-            with_state(|s| s.dirty = false);
+            with_state(|s| {
+                s.dirty = false;
+                s.save_due = None;
+            });
             tracing::debug!("Saved {} holograms to {}", holograms.len(), path.display());
             true
         }
@@ -682,5 +777,54 @@ pub fn write_default_config(data_folder: &std::path::Path) {
     if !path.exists() {
         let _ = std::fs::create_dir_all(data_folder);
         let _ = std::fs::write(&path, crate::config::DEFAULT_CONFIG);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_save_coalesces_bursts_and_respects_save_on_changed() {
+        let mut state = State::new(Config::default(), PathBuf::from("."));
+        state.clock = 10;
+
+        // Burst of 20 edits within the same window schedules exactly one flush.
+        for _ in 0..20 {
+            state.mark_dirty_for_save(false);
+        }
+        assert!(state.dirty);
+        assert!(state.has_pending_save());
+        assert_eq!(state.save_due, Some(10 + SAVE_DEBOUNCE_TICKS));
+
+        // Later edits inside the window do not push back the deadline (no starvation).
+        state.clock = 20;
+        state.mark_dirty_for_save(false);
+        assert_eq!(state.save_due, Some(10 + SAVE_DEBOUNCE_TICKS));
+        assert!(!state.take_due_save());
+
+        // Flush fires once when the deadline is reached.
+        state.clock = 10 + SAVE_DEBOUNCE_TICKS;
+        assert!(state.take_due_save());
+        assert!(!state.take_due_save());
+        assert!(!state.has_pending_save());
+
+        // With save_on_changed disabled, non-forced edits stay dirty without scheduling a flush.
+        state.dirty = false;
+        state.config.save_on_changed = false;
+        state.mark_dirty_for_save(false);
+        assert!(state.dirty);
+        assert!(!state.has_pending_save());
+        assert!(!state.take_due_save());
+
+        // Forced edits (IPC) still coalesce and schedule a flush even when save_on_changed is false.
+        for _ in 0..10 {
+            state.mark_dirty_for_save(true);
+        }
+        assert!(state.has_pending_save());
+        assert_eq!(state.save_due, Some(state.clock + SAVE_DEBOUNCE_TICKS));
+        state.clock += SAVE_DEBOUNCE_TICKS;
+        assert!(state.take_due_save());
+        assert!(!state.has_pending_save());
     }
 }

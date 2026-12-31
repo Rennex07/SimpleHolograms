@@ -634,10 +634,9 @@ async fn create(
     bridge::sync(server, &data).await;
     bridge::with_state(|s| {
         s.holograms.insert(State::key(&data.name), data.clone());
-        s.dirty = true;
+        s.mark_dirty_for_save(false);
     });
 
-    save_changed(sender);
     success(sender, "Created the hologram");
     Ok(0)
 }
@@ -804,22 +803,12 @@ fn line_text(tail: &str) -> String {
     tail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn save_text(sender: &CommandSender, server: &Server, data: &HologramData) {
+async fn save_text(_sender: &CommandSender, server: &Server, data: &HologramData) {
     bridge::with_state(|s| {
         s.holograms.insert(State::key(&data.name), data.clone());
-        s.dirty = true;
+        s.mark_dirty_for_save(false);
     });
     bridge::sync(server, data).await;
-    save_changed(sender);
-}
-
-fn save_changed(sender: &CommandSender) {
-    if bridge::with_state(|s| s.config.save_on_changed) && !bridge::save_to_disk() {
-        error(
-            sender,
-            "Hologram changes could not be saved; they remain in memory",
-        );
-    }
 }
 
 fn info_command(
@@ -1319,11 +1308,9 @@ async fn set_location(sender: &CommandSender, server: &Server, name: String, loc
     data.location = location;
     bridge::with_state(|s| {
         s.holograms.insert(State::key(&name), data.clone());
-        s.dirty = true;
+        s.mark_dirty_for_save(false);
     });
     bridge::sync(server, &data).await;
-
-    save_changed(sender);
 
     let moved = &data.location;
     success(
@@ -1343,6 +1330,9 @@ async fn reload(
     sender: &CommandSender,
     server: &Server,
 ) -> pumpkin_plugin_api::Result<i32, CommandError> {
+    if bridge::with_state(|s| s.has_pending_save()) {
+        bridge::save_to_disk();
+    }
     if bridge::with_state(|s| s.dirty) {
         error(
             sender,

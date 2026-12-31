@@ -297,10 +297,25 @@ fn format_bit(name: &str) -> Option<u8> {
     Some(1 << index)
 }
 
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|window| window.eq_ignore_ascii_case(n))
+}
+
 /// Applies the tag `rest` starts with and returns how much of `rest` it covers.
 fn tag(rest: &str, style: &mut Span, out: &mut Vec<Span>) -> Option<usize> {
     let end = rest.find('>')?;
-    let name = rest[1..end].to_ascii_lowercase();
+    let raw_name = &rest[1..end];
+    let name: std::borrow::Cow<'_, str> = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(raw_name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(raw_name)
+    };
     let after = end + 1;
     if let Some(closed) = name.strip_prefix('/') {
         if let Some(bit) = format_bit(closed) {
@@ -346,7 +361,7 @@ fn tag(rest: &str, style: &mut Span, out: &mut Vec<Span>) -> Option<usize> {
     };
     flush(style, out);
     let body = &rest[after..];
-    let (inner, used) = match body.to_ascii_lowercase().find(close) {
+    let (inner, used) = match find_ascii_ci(body, close) {
         Some(at) => (&body[..at], at + close.len()),
         None => (body, body.len()),
     };
@@ -523,6 +538,32 @@ mod tests {
         assert_eq!(
             super::spans("<rainbow>x")[0].paint,
             Some(Paint::Rgb(0xFF_55_55))
+        );
+    }
+
+    #[test]
+    fn tag_matching_is_ascii_case_insensitive_across_utf8() {
+        assert_eq!(find_ascii_ci("café</RAINBOW>!", "</rainbow>"), Some(5));
+        assert_eq!(find_ascii_ci("café", "</rainbow>"), None);
+        assert_eq!(find_ascii_ci("ab", "</rainbow>"), None);
+
+        let mixed = spans("<RED>a<B>é</B></RED><GRADIENT:#000000:#0000FF>éx</Gradient>z");
+        assert_eq!(mixed[0].text, "a");
+        assert_eq!(mixed[0].paint, Some(Paint::Named("red")));
+        assert_eq!(mixed[1].text, "é");
+        assert_eq!(mixed[1].formats, 2);
+        assert_eq!(mixed[2].text, "é");
+        assert_eq!(mixed[2].paint, Some(Paint::Rgb(0)));
+        assert_eq!(mixed[3].text, "x");
+        assert_eq!(mixed[3].paint, Some(Paint::Rgb(0xFF)));
+        assert_eq!((mixed[4].text.as_str(), mixed[4].paint), ("z", None));
+
+        let rainbow_utf8 = spans("<RAINBOW>★</Rainbow>end");
+        assert_eq!(rainbow_utf8[0].text, "★");
+        assert_eq!(rainbow_utf8[0].paint, Some(Paint::Rgb(0xFF_55_55)));
+        assert_eq!(
+            (rainbow_utf8[1].text.as_str(), rainbow_utf8[1].paint),
+            ("end", None)
         );
     }
 

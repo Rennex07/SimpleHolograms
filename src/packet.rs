@@ -66,6 +66,10 @@ pub fn personalized(data: &HologramData) -> bool {
         || data.text.iter().any(|line| line.contains('%'))
 }
 
+pub fn has_active_state() -> bool {
+    !lock(&VIEWS).is_empty() || !lock(&CLICKS).is_empty() || !lock(&PAGES).is_empty()
+}
+
 pub fn request_refresh() {
     CHANGED.store(true, Ordering::Relaxed);
 }
@@ -76,6 +80,23 @@ pub fn take_request() -> bool {
 
 pub fn clicked(connection: u64, entity: i32) -> Option<String> {
     lock(&CLICKS).get(&(connection, entity)).cloned()
+}
+
+/// Returns true when `text` contains a `%placeholder%` token (non-empty, no whitespace).
+pub fn has_placeholder_token(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            return false;
+        };
+        let inner = &after[..end];
+        if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+            return true;
+        }
+        rest = &after[end..];
+    }
+    false
 }
 
 /// Moves one viewer to the page `choose` picks from the current page and the page count.
@@ -99,28 +120,44 @@ pub fn turn_all(server: &Server, data: &HologramData, page: usize) {
     }
 }
 
-/// Fills in PumpkinPIE placeholders for `player`, then the few this plugin knows itself.
+/// Fills in the few placeholders this plugin knows itself, then PumpkinPIE placeholders
+/// if any `%placeholder%` token remains.
 pub async fn resolve(server: &Server, player: &Player, text: &str) -> String {
+    resolve_with_online(server, player, text, None).await
+}
+
+async fn resolve_with_online(
+    server: &Server,
+    player: &Player,
+    text: &str,
+    online_count: Option<usize>,
+) -> String {
     if !text.contains('%') {
         return text.to_string();
     }
-    let name = player.get_name();
-    let mut out = PieClient::new()
-        .set_placeholders(Some(&name), text)
-        .await
-        .map_or_else(|_| text.to_string(), |resolved| resolved.text);
-    if out.contains('%') {
-        for token in ["%player_name%", "%player%"] {
-            out = out.replace(token, &name);
-        }
-        if out.contains("%online%") {
-            out = out.replace("%online%", &server.get_all_players().len().to_string());
-        }
-        if out.contains("%world%") {
-            out = out.replace("%world%", &player.get_world().get_id());
+    let mut out = text.to_string();
+    let mut name: Option<String> = None;
+    for token in ["%player_name%", "%player%"] {
+        if out.contains(token) {
+            let player_name = name.get_or_insert_with(|| player.get_name());
+            out = out.replace(token, player_name);
         }
     }
-    out
+    if out.contains("%online%") {
+        let count = online_count.unwrap_or_else(|| server.get_all_players().len());
+        out = out.replace("%online%", &count.to_string());
+    }
+    if out.contains("%world%") {
+        out = out.replace("%world%", &player.get_world().get_id());
+    }
+    if !has_placeholder_token(&out) {
+        return out;
+    }
+    let player_name = name.get_or_insert_with(|| player.get_name());
+    PieClient::new()
+        .set_placeholders(Some(player_name), &out)
+        .await
+        .map_or_else(|_| out, |resolved| resolved.text)
 }
 
 fn varint(out: &mut Vec<u8>, value: i32) {
@@ -267,14 +304,120 @@ pub async fn clear(server: &Server) {
     lock(&CLICKS).clear();
 }
 
+/// A personalized hologram paired with its pre-lowercased state key.
+pub struct Entry {
+    pub key: String,
+    pub data: HologramData,
+}
+
 /// One pass over the viewers.
 pub struct Pass<'a> {
-    pub holograms: &'a [HologramData],
+    pub holograms: &'a [Entry],
     /// Keys whose text may have changed since the last pass.
     pub due: &'a BTreeSet<String>,
+    /// True on visibility sweeps or explicit refresh requests; false when only `due` changed.
+    pub full_pass: bool,
     pub default_distance: i32,
     pub animations: &'a Animations,
     pub clock: u64,
+}
+
+enum PreparedPart {
+    Text {
+        offset: f32,
+        template: String,
+        static_metadata: Option<Vec<u8>>,
+    },
+    Item {
+        offset: f32,
+        metadata: Vec<u8>,
+    },
+    Block {
+        offset: f32,
+        metadata: Vec<u8>,
+    },
+}
+
+impl PreparedPart {
+    fn offset(&self) -> f32 {
+        match self {
+            Self::Text { offset, .. } | Self::Item { offset, .. } | Self::Block { offset, .. } => {
+                *offset
+            }
+        }
+    }
+
+    fn entity_type(&self) -> i32 {
+        match self {
+            Self::Block { .. } => 15,
+            Self::Item { .. } => 75,
+            Self::Text { .. } => 137,
+        }
+    }
+}
+
+struct PreparedPage {
+    parts: Vec<PreparedPart>,
+    click_metadata: Option<Vec<u8>>,
+}
+
+fn prepare_page(
+    data: &HologramData,
+    page: usize,
+    distance: i32,
+    animations: &Animations,
+    clock: u64,
+) -> PreparedPage {
+    let layout = rows::layout(data.page(page), data.scale);
+    let page_num = (page + 1).to_string();
+    let page_count = data.page_count().to_string();
+    let mut parts = Vec::with_capacity(layout.parts.len());
+    for part in layout.parts {
+        match part.kind {
+            PartKind::Text(raw) => {
+                let template = rows::animate(&raw, animations, clock)
+                    .replace("%page%", &page_num)
+                    .replace("%pages%", &page_count);
+                let static_metadata = if !has_placeholder_token(&template) {
+                    let component = bridge::component(&template);
+                    Some(metadata(
+                        data,
+                        &Content::Text(&component.encode()),
+                        distance,
+                    ))
+                } else {
+                    None
+                };
+                parts.push(PreparedPart::Text {
+                    offset: part.offset,
+                    template,
+                    static_metadata,
+                });
+            }
+            PartKind::Item(item) => {
+                let meta = metadata(data, &Content::Item(&item), distance);
+                parts.push(PreparedPart::Item {
+                    offset: part.offset,
+                    metadata: meta,
+                });
+            }
+            PartKind::Block(block) => {
+                if let Some(state) = bridge::block_state(&block) {
+                    let meta = metadata(data, &Content::Block(state, block.size), distance);
+                    parts.push(PreparedPart::Block {
+                        offset: part.offset,
+                        metadata: meta,
+                    });
+                }
+            }
+        }
+    }
+    let click_metadata = (!data.actions.is_empty())
+        .then(|| click_metadata(layout.width.clamp(0.75, 3.0), layout.height.max(0.25)));
+    PreparedPage {
+        parts,
+        click_metadata,
+    }
 }
 
 fn in_range(
@@ -292,8 +435,21 @@ fn in_range(
 }
 
 pub async fn refresh(server: &Server, pass: Pass<'_>) {
+    let players = server.get_all_players();
+    let online_count = players.len();
+    let distances: Vec<i32> = pass
+        .holograms
+        .iter()
+        .map(|entry| {
+            entry
+                .data
+                .effective_visibility_distance(pass.default_distance)
+                .max(1)
+        })
+        .collect();
+    let mut prepared: BTreeMap<(usize, usize), PreparedPage> = BTreeMap::new();
     let mut connected = BTreeSet::new();
-    for player in server.get_all_players() {
+    for player in players {
         let Some(java) = player.as_java() else {
             continue;
         };
@@ -308,43 +464,68 @@ pub async fn refresh(server: &Server, pass: Pass<'_>) {
         let dimension = world.get_dimension();
         let position = player.get_position();
         let mut visible = BTreeSet::new();
-        for data in pass.holograms {
-            let distance = data
-                .effective_visibility_distance(pass.default_distance)
-                .max(1);
+        let mut gone = Vec::new();
+        for (idx, entry) in pass.holograms.iter().enumerate() {
+            let key = &entry.key;
+            let data = &entry.data;
+            let distance = distances[idx];
             if !in_range(data, &world_id, &dimension, position, distance) {
+                if !pass.full_pass
+                    && let Some(old) = view.remove(key)
+                {
+                    gone.extend(ids(&old));
+                }
                 continue;
             }
-            let key = data.name.to_lowercase();
             let page = lock(&PAGES)
                 .get(&(connection, key.clone()))
                 .copied()
                 .unwrap_or_default()
                 .min(data.page_count() - 1);
-            let old = view.get(&key).filter(|old| {
+            let old = view.get(key).filter(|old| {
                 old.data == *data
                     && old.page == page
                     && old.distance == distance
                     && old.dimension == dimension
                     && old.world == world_id
             });
-            if old.is_some() && !pass.due.contains(&key) {
-                visible.insert(key);
+            if old.is_some() && !pass.due.contains(key) {
+                if pass.full_pass {
+                    visible.insert(key.clone());
+                }
                 continue;
             }
             if !crate::click::may_see(&player, data).await {
+                if !pass.full_pass
+                    && let Some(old) = view.remove(key)
+                {
+                    gone.extend(ids(&old));
+                }
                 continue;
             }
-            visible.insert(key.clone());
+            if pass.full_pass {
+                visible.insert(key.clone());
+            }
 
-            let layout = rows::layout(data.page(page), data.scale);
+            let page_data = prepared
+                .entry((idx, page))
+                .or_insert_with(|| prepare_page(data, page, distance, pass.animations, pass.clock));
             let mut texts = Vec::new();
-            for part in &layout.parts {
-                if let PartKind::Text(text) = &part.kind {
-                    let text = rows::animate(text, pass.animations, pass.clock)
-                        .replace("%page%", &(page + 1).to_string())
-                        .replace("%pages%", &data.page_count().to_string());
-                    texts.push(resolve(server, &player, &text).await);
+            for part in &page_data.parts {
+                if let PreparedPart::Text {
+                    template,
+                    static_metadata,
+                    ..
+                } = part
+                {
+                    if static_metadata.is_some() {
+                        texts.push(template.clone());
+                    } else {
+                        texts.push(
+                            resolve_with_online(server, &player, template, Some(online_count))
+                                .await,
+                        );
+                    }
                 }
             }
             if old.is_some_and(|old| old.texts == texts) {
@@ -352,39 +533,49 @@ pub async fn refresh(server: &Server, pass: Pass<'_>) {
             }
 
             let base = data.location.position();
-            let mut next = Vec::new();
+            let mut next = Vec::with_capacity(
+                page_data.parts.len() + usize::from(page_data.click_metadata.is_some()),
+            );
             let mut text = texts.iter();
-            for part in &layout.parts {
-                let metadata = match &part.kind {
-                    PartKind::Text(_) => {
+            for part in &page_data.parts {
+                let metadata = match part {
+                    PreparedPart::Text {
+                        static_metadata: Some(meta),
+                        ..
+                    } => {
+                        let _ = text.next();
+                        meta.clone()
+                    }
+                    PreparedPart::Text {
+                        static_metadata: None,
+                        ..
+                    } => {
                         let component = bridge::component(text.next().map_or("", String::as_str));
                         metadata(data, &Content::Text(&component.encode()), distance)
                     }
-                    PartKind::Item(item) => metadata(data, &Content::Item(item), distance),
-                    PartKind::Block(block) => match bridge::block_state(block) {
-                        Some(state) => metadata(data, &Content::Block(state, block.size), distance),
-                        None => continue,
-                    },
+                    PreparedPart::Item { metadata, .. } | PreparedPart::Block { metadata, .. } => {
+                        metadata.clone()
+                    }
                 };
                 next.push((
                     Place {
-                        entity_type: part.kind.entity_type(),
-                        position: (base.0, base.1 + f64::from(part.offset), base.2),
+                        entity_type: part.entity_type(),
+                        position: (base.0, base.1 + f64::from(part.offset()), base.2),
                     },
                     metadata,
                 ));
             }
-            if !data.actions.is_empty() {
+            if let Some(click_meta) = &page_data.click_metadata {
                 next.push((
                     Place {
                         entity_type: INTERACTION,
                         position: base,
                     },
-                    click_metadata(layout.width.clamp(0.75, 3.0), layout.height.max(0.25)),
+                    click_meta.clone(),
                 ));
             }
 
-            let previous = view.remove(&key);
+            let previous = view.remove(key);
             let entities = match previous {
                 Some(previous) if same_places(&previous, &next, data, &world_id, &dimension) => {
                     let mut entities = previous.entities;
@@ -418,7 +609,7 @@ pub async fn refresh(server: &Server, pass: Pass<'_>) {
                 }
             };
             view.insert(
-                key,
+                key.clone(),
                 Rendered {
                     data: data.clone(),
                     page,
@@ -430,13 +621,15 @@ pub async fn refresh(server: &Server, pass: Pass<'_>) {
                 },
             );
         }
-        let gone = view
-            .iter()
-            .filter(|(key, _)| !visible.contains(*key))
-            .flat_map(|(_, rendered)| ids(rendered))
-            .collect();
+        if pass.full_pass {
+            gone.extend(
+                view.iter()
+                    .filter(|(key, _)| !visible.contains(*key))
+                    .flat_map(|(_, rendered)| ids(rendered)),
+            );
+            view.retain(|key, _| visible.contains(key));
+        }
         remove(&java, gone).await;
-        view.retain(|key, _| visible.contains(key));
         lock(&VIEWS).insert(connection, view);
     }
     lock(&VIEWS).retain(|connection, _| connected.contains(connection));
@@ -543,5 +736,16 @@ mod tests {
         let mut data = hologram();
         data.more_pages.push(vec!["two".into()]);
         assert!(personalized(&data));
+    }
+
+    #[test]
+    fn detects_placeholder_tokens() {
+        assert!(!has_placeholder_token("plain text"));
+        assert!(!has_placeholder_token("100% off"));
+        assert!(!has_placeholder_token("%%"));
+        assert!(!has_placeholder_token("a % b % c"));
+        assert!(has_placeholder_token("%player_ping%"));
+        assert!(has_placeholder_token("50% %vault_balance%"));
+        assert!(has_placeholder_token("%player_has_permission:vip.board%"));
     }
 }

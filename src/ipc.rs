@@ -547,11 +547,10 @@ pub async fn handle(message: &[u8]) -> Result<Vec<u8>, String> {
             }
             bridge::with_state(|s| {
                 s.holograms.insert(State::key(&data.name), data.clone());
-                s.dirty = true;
+                s.mark_dirty_for_save(true);
             });
             bridge::sync(lease.get(), &data).await;
             drop(lease);
-            bridge::save_to_disk();
             Ok(format!("{{\"ok\":true,\"name\":{}}}", json_escape(&data.name)).into_bytes())
         }
 
@@ -567,14 +566,13 @@ pub async fn handle(message: &[u8]) -> Result<Vec<u8>, String> {
                 s.next_text.remove(&key);
                 let existed = s.holograms.remove(&key).is_some();
                 if existed {
-                    s.dirty = true;
+                    s.mark_dirty_for_save(true);
                 }
                 existed
             });
             if removed {
                 bridge::despawn(name);
                 crate::packet::request_refresh();
-                bridge::save_to_disk();
             }
             Ok(format!("{{\"ok\":true,\"removed\":{removed}}}").into_bytes())
         }
@@ -606,7 +604,7 @@ pub async fn handle(message: &[u8]) -> Result<Vec<u8>, String> {
                     }
                 }
                 if !names.is_empty() {
-                    s.dirty = true;
+                    s.mark_dirty_for_save(true);
                 }
                 names
             });
@@ -616,7 +614,6 @@ pub async fn handle(message: &[u8]) -> Result<Vec<u8>, String> {
             }
             if count > 0 {
                 crate::packet::request_refresh();
-                bridge::save_to_disk();
             }
             Ok(format!("{{\"ok\":true,\"removed\":{count}}}").into_bytes())
         }
